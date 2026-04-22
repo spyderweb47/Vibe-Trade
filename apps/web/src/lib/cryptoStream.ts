@@ -280,6 +280,180 @@ export function subscribeLive(symbol: string, listener: Listener): () => void {
 // Synthesise a 2-bar "dataset" so the existing widget code (which reads
 // data.bars[-1].close etc.) works without changes.
 
+/* ─── Kline (candle) stream — for live Chart updates ───────────────── */
+// Binance publishes per-interval candle updates on kline streams.
+// Each message carries the CURRENT candle — `x: true` means the
+// candle just closed and the next push will be a new interval.
+// We use this to tick the last bar on a chart in real time.
+//
+// Stream URL shape: wss://.../ws/<symbol>@kline_<interval>
+//   Example: wss://stream.binance.com:9443/ws/btcusdt@kline_1m
+
+interface BinanceKline {
+  t: number;    // kline open time (unix ms)
+  T: number;    // kline close time (unix ms)
+  s: string;    // symbol, e.g. "BTCUSDT"
+  i: string;    // interval, e.g. "1m"
+  o: string;    // open
+  h: string;    // high
+  l: string;    // low
+  c: string;    // close
+  v: string;    // base-asset volume
+  x: boolean;   // is this kline closed (final)
+}
+
+interface BinanceKlineMessage {
+  e: string;    // event type: "kline"
+  s: string;    // symbol
+  k: BinanceKline;
+}
+
+export interface LiveKline {
+  symbol: string;       // original (BTC-USD)
+  interval: string;     // e.g. "1m"
+  time: number;         // kline open time in unix SECONDS (chart convention)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  closed: boolean;      // true when this kline is final (next push opens a new bar)
+}
+
+type KlineListener = (bar: LiveKline) => void;
+
+// Binance-supported intervals. If the user's dataset timeframe isn't
+// on this list, we can't provide a live feed.
+const SUPPORTED_INTERVALS = new Set([
+  "1s", "1m", "3m", "5m", "15m", "30m",
+  "1h", "2h", "4h", "6h", "8h", "12h",
+  "1d", "3d", "1w", "1M",
+]);
+
+export function isSupportedKlineInterval(interval: string): boolean {
+  return SUPPORTED_INTERVALS.has(interval);
+}
+
+// Per-(symbol, interval) state. One WebSocket each — simpler than
+// multiplexing kline streams alongside the ticker multiplex.
+interface KlineState {
+  ws: WebSocket | null;
+  listeners: Set<KlineListener>;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectAttempts: number;
+}
+const _klineState = new Map<string, KlineState>();
+
+function _klineKey(symbol: string, interval: string): string {
+  return `${toBinanceSymbol(symbol)}@${interval}`;
+}
+
+function _openKlineSocket(symbol: string, interval: string): void {
+  if (typeof window === "undefined") return;
+  const binSym = toBinanceSymbol(symbol);
+  if (!binSym) return;
+  if (!SUPPORTED_INTERVALS.has(interval)) return;
+
+  const key = _klineKey(symbol, interval);
+  const state = _klineState.get(key);
+  if (!state) return;
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+
+  const url = `wss://stream.binance.com:9443/ws/${binSym}@kline_${interval}`;
+  console.log(`[crypto-kline] opening WS ${binSym} ${interval}`);
+  const ws = new WebSocket(url);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    state.reconnectAttempts = 0;
+    console.log(`[crypto-kline] connected ${binSym} ${interval}`);
+  };
+
+  ws.onmessage = (e) => {
+    let parsed: BinanceKlineMessage;
+    try {
+      parsed = JSON.parse(String(e.data));
+    } catch { return; }
+    const k = parsed.k;
+    if (!k) return;
+    const bar: LiveKline = {
+      symbol,
+      interval,
+      time: Math.floor(k.t / 1000),  // ms → sec
+      open: Number(k.o),
+      high: Number(k.h),
+      low: Number(k.l),
+      close: Number(k.c),
+      volume: Number(k.v),
+      closed: Boolean(k.x),
+    };
+    state.listeners.forEach((fn) => fn(bar));
+  };
+
+  ws.onerror = (e) => {
+    console.warn(`[crypto-kline] error ${binSym} ${interval}`, e);
+  };
+
+  ws.onclose = () => {
+    console.log(`[crypto-kline] closed ${binSym} ${interval}`);
+    state.ws = null;
+    if (state.listeners.size > 0) {
+      state.reconnectAttempts++;
+      const delay = Math.min(30_000, 1000 * 2 ** Math.min(state.reconnectAttempts, 5));
+      console.log(`[crypto-kline] reconnecting ${binSym} in ${delay}ms (attempt ${state.reconnectAttempts})`);
+      if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = setTimeout(() => _openKlineSocket(symbol, interval), delay);
+    }
+  };
+}
+
+/**
+ * Subscribe to live kline (candle) updates for a symbol at an interval.
+ * Returns an unsubscribe function. First subscriber opens the WS;
+ * last unsubscriber closes it.
+ *
+ * Returns null if the symbol isn't routable to Binance or the
+ * interval isn't supported. Callers should show "realtime not
+ * available" UI in that case.
+ */
+export function subscribeLiveKline(
+  symbol: string,
+  interval: string,
+  listener: KlineListener,
+): (() => void) | null {
+  const binSym = toBinanceSymbol(symbol);
+  if (!binSym) return null;
+  if (!SUPPORTED_INTERVALS.has(interval)) return null;
+
+  const key = _klineKey(symbol, interval);
+  let state = _klineState.get(key);
+  if (!state) {
+    state = {
+      ws: null,
+      listeners: new Set(),
+      reconnectTimer: null,
+      reconnectAttempts: 0,
+    };
+    _klineState.set(key, state);
+  }
+  state.listeners.add(listener);
+  if (!state.ws) _openKlineSocket(symbol, interval);
+
+  return () => {
+    const s = _klineState.get(key);
+    if (!s) return;
+    s.listeners.delete(listener);
+    if (s.listeners.size === 0) {
+      if (s.reconnectTimer) { clearTimeout(s.reconnectTimer); s.reconnectTimer = null; }
+      if (s.ws) {
+        try { s.ws.close(); } catch { /* ignore */ }
+      }
+      _klineState.delete(key);
+    }
+  };
+}
+
+
 export function tickToDataset(tick: LiveTick): FetchedDataset {
   // Bar 0 = synthetic 24h-open anchor
   // Bar 1 = current tick

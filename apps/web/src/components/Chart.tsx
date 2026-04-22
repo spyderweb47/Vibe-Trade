@@ -27,6 +27,7 @@ import { PineDrawingsPrimitive } from "@/lib/chart-primitives/PineDrawingsPrimit
 import { TradeBoxPrimitive } from "@/lib/chart-primitives/TradeBoxPrimitive";
 import type { DrawingPhase } from "@/lib/chart-primitives/patternSelectorTypes";
 import { PatternSelectorToolbar } from "./PatternSelectorToolbar";
+import { subscribeLiveKline, isCryptoSymbol, isSupportedKlineInterval } from "@/lib/cryptoStream";
 
 interface ChartProps {
   data: OHLCBar[];
@@ -506,6 +507,76 @@ export function Chart({
       prevCursorRef.current = -1;
     }
   }, [appModeTop]);
+
+  // ─── Live price feed ──────────────────────────────────────────────
+  // For CRYPTO symbols on a supported interval, subscribe to Binance's
+  // kline stream and push real-time candle updates into the chart
+  // series. Each incoming kline message carries the CURRENT candle
+  // with updated high/low/close; when `closed: true`, the next
+  // message opens a fresh candle.
+  //
+  // Non-crypto symbols (stocks, indices, forex, commodities) have no
+  // free realtime feed — the chart shows historical yfinance data
+  // only. ChartWindow's title bar shows a "DELAYED" badge in that
+  // case so the user knows.
+  //
+  // Skips entirely in playground mode (replay) and when the dataset
+  // has no defined interval. `datasets` + `activeDs` are already in
+  // scope above (used by other effects in this component); we just
+  // derive symbol + interval from them for the feed.
+  const liveDs = datasetId ? datasets.find((d) => d.id === datasetId) : undefined;
+  const liveSymbol = liveDs?.metadata?.symbol ? String(liveDs.metadata.symbol) : "";
+  const liveInterval = liveDs?.metadata?.nativeTimeframe
+    ? String(liveDs.metadata.nativeTimeframe)
+    : "";
+
+  useEffect(() => {
+    if (appModeTop === "playground") return;
+    if (!liveSymbol || !liveInterval) return;
+    if (!isCryptoSymbol(liveSymbol) || !isSupportedKlineInterval(liveInterval)) return;
+    const series = seriesRef.current;
+    const volSeries = volumeSeriesRef.current;
+    if (!series) return;
+
+    const unsub = subscribeLiveKline(liveSymbol, liveInterval, (bar) => {
+      // Guard against late messages after unmount — seriesRef may
+      // have been nulled by the chart teardown effect.
+      if (!seriesRef.current) return;
+      try {
+        seriesRef.current.update({
+          time: bar.time as Time,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+        });
+        if (volSeries) {
+          volSeries.update({
+            time: bar.time as Time,
+            value: bar.volume,
+            color: bar.close >= bar.open ? "rgba(38,166,154,0.2)" : "rgba(239,83,80,0.2)",
+          });
+        }
+      } catch {
+        // Swallow — a race between setData replacing the series and
+        // a kline arriving mid-transition. Next kline tick will fix
+        // the display.
+      }
+    });
+
+    if (!unsub) {
+      // Subscription couldn't be set up (shouldn't happen since we
+      // guarded with isCryptoSymbol + isSupportedKlineInterval, but
+      // defensive).
+      console.log(`[chart] live feed unavailable for ${liveSymbol} ${liveInterval}`);
+      return;
+    }
+
+    console.log(`[chart] live feed active for ${liveSymbol} ${liveInterval}`);
+    return () => {
+      unsub();
+    };
+  }, [liveSymbol, liveInterval, appModeTop]);
 
   // Historic news markers — push store state into the primitive whenever
   // it changes. Scope per chart:

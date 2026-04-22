@@ -9,6 +9,7 @@ import { NewsArticleWindow } from "./NewsArticleWindow";
 import { SKILL_OUTPUT_COMPONENTS } from "@/components/BottomPanel";
 import { setLiveCanvasPos, clearLiveCanvasPos } from "./liveCanvasPositions";
 import { CanvasOverlayContext } from "./Canvas";
+import { isCryptoSymbol, isSupportedKlineInterval } from "@/lib/cryptoStream";
 import type { ChartWindow as ChartWindowType } from "@/types";
 
 interface Props {
@@ -180,6 +181,27 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
   // remount crash).
   const overlayEl = useContext(CanvasOverlayContext);
 
+  // Live feed status for the title-bar badge. Only charts can have
+  // a feed; news + skill windows don't show the badge (undefined).
+  //
+  //   live     — symbol is crypto + interval is supported by Binance
+  //              kline stream. The Chart component will open a WS
+  //              and tick the last candle in real time.
+  //   delayed  — symbol isn't routable to a free realtime source
+  //              (stocks, indices, commodities). Data is from
+  //              yfinance, typically 15-20 min delayed.
+  //   null     — not a chart window.
+  let liveStatus: "live" | "delayed" | null = null;
+  if (kind === "chart") {
+    const sym = ds?.metadata?.symbol ? String(ds.metadata.symbol) : "";
+    const tf = ds?.metadata?.nativeTimeframe ? String(ds.metadata.nativeTimeframe) : "";
+    if (sym && isCryptoSymbol(sym) && tf && isSupportedKlineInterval(tf)) {
+      liveStatus = "live";
+    } else if (sym) {
+      liveStatus = "delayed";
+    }
+  }
+
   // The window chrome + body rendered identically in both modes —
   // only the wrapper differs (Rnd vs fixed-inset overlay).
   const windowBody = (
@@ -202,6 +224,7 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
         onClose={onClose}
         onToggleExpand={onToggleExpand}
         subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
+        liveStatus={liveStatus}
       />
       <div className="flex-1 min-h-0 relative overflow-hidden">
         <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
@@ -272,6 +295,7 @@ function WindowTitleBar({
   focused,
   expanded,
   subtitle,
+  liveStatus,
   onClose,
   onToggleExpand,
 }: {
@@ -279,6 +303,12 @@ function WindowTitleBar({
   focused: boolean;
   expanded: boolean;
   subtitle?: string;
+  /** Optional live-feed indicator — rendered as a green pulsing dot
+   *  ("LIVE") when a realtime WebSocket is streaming ticks into this
+   *  chart, or a muted "DELAYED" label when the asset has no free
+   *  realtime source (stocks, indices, commodities).
+   *  undefined → nothing shown (non-chart windows). */
+  liveStatus?: "live" | "delayed" | null;
   onClose: (e: React.MouseEvent) => void;
   onToggleExpand: (e: React.MouseEvent) => void;
 }) {
@@ -305,6 +335,28 @@ function WindowTitleBar({
       {subtitle && (
         <span className="text-[8px] uppercase truncate" style={{ color: "var(--text-muted)" }}>
           {subtitle}
+        </span>
+      )}
+      {liveStatus === "live" && (
+        <span
+          className="flex items-center gap-1 px-1 text-[8px] font-bold uppercase tracking-wider"
+          style={{ color: "var(--up)" }}
+          title="Real-time feed from Binance WebSocket"
+        >
+          <span
+            className="h-1.5 w-1.5"
+            style={{ background: "var(--up)", animation: "pulse 1s infinite" }}
+          />
+          Live
+        </span>
+      )}
+      {liveStatus === "delayed" && (
+        <span
+          className="text-[8px] font-semibold uppercase tracking-wider"
+          style={{ color: "var(--text-muted)" }}
+          title="No free realtime feed for this asset. Showing yfinance data (typically 15-20 min delayed)."
+        >
+          Delayed
         </span>
       )}
 
