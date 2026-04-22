@@ -1,9 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useStore } from "@/store/useStore";
 import { CanvasEdges } from "./CanvasEdges";
+
+/**
+ * Overlay target for the fullscreen-expand feature. ChartWindow
+ * portals its expanded content into this DOM node so the content
+ * escapes the transformed `world` div — meaning the expanded window
+ * is never scaled/panned by the canvas transform, always truly
+ * fullscreen over the canvas area.
+ *
+ * Value: a stable DOM node, or null before Canvas mounts.
+ */
+export const CanvasOverlayContext = createContext<HTMLDivElement | null>(null);
 
 // react-rnd touches `document` at module load, so the ChartWindow must
 // be client-only. next/dynamic with ssr:false is the recommended escape
@@ -37,6 +48,11 @@ export function Canvas() {
   const activeDataset = useStore((s) => s.activeDataset);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  // Store the overlay DOM node in state so a mount update triggers
+  // re-render — the Context value needs to be the actual element, not
+  // the ref object.
+  const [overlayEl, setOverlayEl] = useState<HTMLDivElement | null>(null);
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
 
   // Zoom/pan state — kept in local state (not Zustand) because it's
@@ -303,56 +319,77 @@ export function Canvas() {
   const gridBgPos = `${transform.x}px ${transform.y}px`;
 
   return (
-    <div
-      ref={containerRef}
-      className="relative h-full w-full overflow-hidden"
-      style={{
-        background: "var(--bg)",
-        backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
-        backgroundSize: `${gridSize}px ${gridSize}px`,
-        backgroundPosition: gridBgPos,
-        cursor,
-      }}
-      onPointerDown={onPointerDown}
-      onContextMenu={onContextMenu}
-    >
-      {!hasWindows && <CanvasEmptyState />}
-
-      {/* World — holds all windows + wires in canvas coordinates. The
-          transform is applied here; everything inside is zoom-aware. */}
+    <CanvasOverlayContext.Provider value={overlayEl}>
       <div
-        className="absolute inset-0"
+        ref={containerRef}
+        className="relative h-full w-full overflow-hidden"
         style={{
-          transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
-          transformOrigin: "0 0",
+          background: "var(--bg)",
+          backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
+          backgroundSize: `${gridSize}px ${gridSize}px`,
+          backgroundPosition: gridBgPos,
+          cursor,
         }}
+        onPointerDown={onPointerDown}
+        onContextMenu={onContextMenu}
       >
-        {hasWindows && <CanvasEdges windows={windows} />}
+        {!hasWindows && <CanvasEmptyState />}
 
-        {hasWindows &&
-          windows.map((w) => (
-            <ChartWindow
-              key={w.id}
-              window={w}
-              focused={w.id === focusedId}
-              canvasBounds={bounds}
-              canvasScale={transform.scale}
-            />
-          ))}
-      </div>
+        {/* World — holds all windows + wires in canvas coordinates. The
+            transform is applied here; everything inside is zoom-aware. */}
+        <div
+          className="absolute inset-0"
+          style={{
+            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
+            transformOrigin: "0 0",
+          }}
+        >
+          {hasWindows && <CanvasEdges windows={windows} />}
 
-      {/* Zoom toolbar — bottom-left corner, screen-space (NOT inside
-          the transformed world) so it stays fixed size. */}
-      {hasWindows && (
-        <ZoomToolbar
-          scale={transform.scale}
-          onZoomIn={() => zoomBy(1.2)}
-          onZoomOut={() => zoomBy(1 / 1.2)}
-          onFit={fitToContent}
-          onReset={resetView}
+          {hasWindows &&
+            windows.map((w) => (
+              <ChartWindow
+                key={w.id}
+                window={w}
+                focused={w.id === focusedId}
+                canvasBounds={bounds}
+                canvasScale={transform.scale}
+              />
+            ))}
+        </div>
+
+        {/* Zoom toolbar — bottom-left corner, screen-space (NOT inside
+            the transformed world) so it stays fixed size. */}
+        {hasWindows && (
+          <ZoomToolbar
+            scale={transform.scale}
+            onZoomIn={() => zoomBy(1.2)}
+            onZoomOut={() => zoomBy(1 / 1.2)}
+            onFit={fitToContent}
+            onReset={resetView}
+          />
+        )}
+
+        {/* Overlay target for expanded windows. Position absolute
+            inset-0 so it fills the canvas bounds (not the whole
+            viewport). Sits above the world at zIndex 100, below the
+            toolbar at zIndex 20... wait — above everything so the
+            expanded window covers the toolbar too. NOT inside the
+            world div, so the canvas transform does NOT affect it —
+            the expanded window is truly fullscreen within the
+            canvas area regardless of zoom/pan.
+            Empty + pointer-events-none by default; ChartWindow
+            portals into it when a window is expanded. */}
+        <div
+          ref={(el) => {
+            overlayRef.current = el;
+            setOverlayEl(el);
+          }}
+          className="absolute inset-0 pointer-events-none"
+          style={{ zIndex: 100 }}
         />
-      )}
-    </div>
+      </div>
+    </CanvasOverlayContext.Provider>
   );
 }
 

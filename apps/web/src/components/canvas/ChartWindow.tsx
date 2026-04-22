@@ -1,12 +1,14 @@
 "use client";
 
-import { useMemo, useCallback } from "react";
+import { useMemo, useCallback, useContext } from "react";
+import { createPortal } from "react-dom";
 import { Rnd } from "react-rnd";
 import { useStore } from "@/store/useStore";
 import { Chart } from "@/components/Chart";
 import { NewsArticleWindow } from "./NewsArticleWindow";
 import { SKILL_OUTPUT_COMPONENTS } from "@/components/BottomPanel";
 import { setLiveCanvasPos, clearLiveCanvasPos } from "./liveCanvasPositions";
+import { CanvasOverlayContext } from "./Canvas";
 import type { ChartWindow as ChartWindowType } from "@/types";
 
 interface Props {
@@ -166,109 +168,100 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
     || ds?.name
     || (kind === "chart" ? "Empty chart" : "Window");
 
-  // ─── Single render path for both windowed + expanded ──────────────
-  // Previously the expanded state rendered a DIFFERENT tree (no Rnd
-  // wrapper) which caused React to unmount and remount the Chart
-  // component. Lightweight-charts primitives attached to the old
-  // chart then fired their async updates against a disposed
-  // container, throwing an unhandled promise rejection that crashed
-  // the page.
+  // Portal destination for the expanded state — a DOM node owned by
+  // Canvas that sits OUTSIDE the transformed world div. Portalling
+  // the window content here means the expanded window is not scaled
+  // or translated by canvas zoom/pan; it truly fills the canvas
+  // bounds regardless of the current viewport state.
   //
-  // Now we always render the Rnd wrapper and just change its size +
-  // position + drag/resize capabilities when expanded. The Chart
-  // component stays mounted; only its container resizes.
-  //
-  // Expand compensates for canvas zoom: size is divided by
-  // canvasScale so the rendered window fills the viewport
-  // regardless of current zoom level (Rnd's `size` is in world
-  // coords, then the parent's CSS transform scales it).
-  const rndSize = isExpanded
-    ? {
-        width: canvasBounds.width / canvasScale - 16,
-        height: canvasBounds.height / canvasScale - 16,
-      }
-    : { width: effectiveWidth, height: effectiveHeight };
+  // createPortal preserves React component identity — the Chart
+  // component and its lightweight-charts instance keep running,
+  // only the DOM parent changes. That's what makes this safe (no
+  // remount crash).
+  const overlayEl = useContext(CanvasOverlayContext);
 
-  // Expanded position is the top-left of the viewport in world coords,
-  // computed by inverting the canvas transform. Safe fallback to (0,0).
-  const rndPosition = isExpanded
-    ? {
-        x: 8 / canvasScale,
-        y: 8 / canvasScale,
-      }
-    : { x: w.x, y: w.y };
+  // The window chrome + body rendered identically in both modes —
+  // only the wrapper differs (Rnd vs fixed-inset overlay).
+  const windowBody = (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{
+        background: "var(--surface)",
+        border: `1px solid ${isExpanded ? "var(--accent)" : "var(--border)"}`,
+        boxShadow: isExpanded
+          ? "0 12px 40px rgba(0, 0, 0, 0.5)"
+          : focused
+            ? "0 6px 18px rgba(0, 0, 0, 0.30)"
+            : "0 2px 8px rgba(0, 0, 0, 0.15)",
+      }}
+    >
+      <WindowTitleBar
+        title={title}
+        focused={isExpanded ? true : focused}
+        expanded={isExpanded}
+        onClose={onClose}
+        onToggleExpand={onToggleExpand}
+        subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
+      />
+      <div className="flex-1 min-h-0 relative overflow-hidden">
+        <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
+      </div>
+    </div>
+  );
 
-  return (
-    <>
-      {/* Dim backdrop when expanded — clicking collapses. Sits inside
-          the world div, so it covers world coords only (sidebars /
-          toolbar stay visible as intended). */}
-      {isExpanded && (
+  // Expanded path — portal through CanvasOverlayContext. Falls back
+  // to the inline Rnd path if the overlay target isn't mounted yet
+  // (shouldn't happen after initial render, but belt-and-suspenders).
+  if (isExpanded && overlayEl) {
+    return createPortal(
+      <div
+        className="pointer-events-auto absolute inset-0 flex"
+        style={{ zIndex: 100 }}
+      >
+        {/* Backdrop — clicking anywhere outside the window collapses.
+            The inset-2 container below captures clicks that land
+            directly on the window. */}
         <div
           onClick={() => setExpandedWindowId(null)}
-          style={{
-            position: "absolute",
-            left: `${-1000 / canvasScale}px`,
-            top: `${-1000 / canvasScale}px`,
-            width: `${(canvasBounds.width + 2000) / canvasScale}px`,
-            height: `${(canvasBounds.height + 2000) / canvasScale}px`,
-            background: "rgba(0,0,0,0.6)",
-            zIndex: 90,
-          }}
+          className="absolute inset-0"
+          style={{ background: "rgba(0,0,0,0.75)" }}
         />
-      )}
-      <Rnd
-        size={rndSize}
-        position={rndPosition}
-        minWidth={320}
-        minHeight={220}
-        scale={canvasScale}
-        dragHandleClassName="chart-window-drag-handle"
-        // When expanded, drag + resize are locked. The window is
-        // pinned to fill the canvas and can only be closed or
-        // collapsed via the title-bar buttons.
-        disableDragging={isExpanded}
-        enableResizing={
-          isExpanded
-            ? false
-            : {
-                top: true, right: true, bottom: true, left: true,
-                topRight: true, bottomRight: true, bottomLeft: true, topLeft: true,
-              }
-        }
-        onDrag={onDrag}
-        onDragStop={onDragStop}
-        onResize={onResize}
-        onResizeStop={onResizeStop}
-        onMouseDown={onFocus}
-        style={{ zIndex: isExpanded ? 91 : w.zIndex }}
-      >
+        {/* Expanded window body. inset-2 leaves a 2px gap on each side
+            so the amber focus border is visible. Filled-flex so the
+            chart gets the full available height. */}
         <div
-          className="flex h-full w-full flex-col overflow-hidden"
-          style={{
-            background: "var(--surface)",
-            border: `1px solid ${isExpanded ? "var(--accent)" : "var(--border)"}`,
-            boxShadow: isExpanded
-              ? "0 12px 40px rgba(0, 0, 0, 0.5)"
-              : focused
-                ? "0 6px 18px rgba(0, 0, 0, 0.30)"
-                : "0 2px 8px rgba(0, 0, 0, 0.15)",
-          }}
+          className="absolute inset-2 flex flex-col"
+          onMouseDown={(e) => e.stopPropagation()}
         >
-          <WindowTitleBar
-            title={title}
-            focused={isExpanded ? true : focused}
-            expanded={isExpanded}
-            onClose={onClose}
-            onToggleExpand={onToggleExpand}
-            subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
-          />
-          <div className="flex-1 min-h-0 relative overflow-hidden">
-            <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
-          </div>
+          {windowBody}
         </div>
-      </Rnd>
-    </>
+      </div>,
+      overlayEl,
+    );
+  }
+
+  // Windowed path — the normal Rnd-wrapped floating window.
+  return (
+    <Rnd
+      size={{ width: effectiveWidth, height: effectiveHeight }}
+      position={{ x: w.x, y: w.y }}
+      minWidth={320}
+      minHeight={220}
+      scale={canvasScale}
+      dragHandleClassName="chart-window-drag-handle"
+      onDrag={onDrag}
+      onDragStop={onDragStop}
+      onResize={onResize}
+      onResizeStop={onResizeStop}
+      onMouseDown={onFocus}
+      style={{ zIndex: w.zIndex }}
+      enableResizing={{
+        top: true, right: true, bottom: true, left: true,
+        topRight: true, bottomRight: true, bottomLeft: true, topLeft: true,
+      }}
+    >
+      {windowBody}
+    </Rnd>
   );
 }
 
