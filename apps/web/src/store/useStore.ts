@@ -233,6 +233,18 @@ interface AppState {
    *  window id. Called from the News page's "Pin to Canvas" button. */
   addNewsWindow: (item: NonNullable<import('@/types').ChartWindow["newsItem"]>) => string;
 
+  /** Spawn a skill-output Canvas window. Used by the tool registry when
+   *  a skill completes — replaces the old bottom-panel-tab flow.
+   *  Dedupes by componentId so re-running a skill reuses its window
+   *  instead of stacking new ones. Returns the window id. */
+  addSkillWindow: (opts: {
+    componentId: string;
+    title?: string;
+    width?: number;
+    height?: number;
+    props?: Record<string, unknown>;
+  }) => string;
+
   /** Which window is currently expanded to Canvas-fill size. null = no
    *  window expanded. Only one can be expanded at a time; others stay
    *  mounted underneath but are visually hidden. */
@@ -965,6 +977,61 @@ export const useStore = create<AppState>((set, get) => ({
         height: 420,
         zIndex: zTop,
         title: item.headline,
+      };
+      return {
+        chartWindows: [...state.chartWindows, newWindow],
+        focusedWindowId: wid,
+      };
+    });
+    const s = get();
+    const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
+    if (snapped) set({ conversations: snapped });
+    return wid;
+  },
+
+  addSkillWindow: (opts) => {
+    const wid = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    set((state) => {
+      // Dedupe by componentId — re-running a skill should reuse its
+      // window, not stack N copies. Most components read live state
+      // from the store so they refresh automatically.
+      const existing = state.chartWindows.find(
+        (w) => w.kind === "skill" && w.skillContent?.componentId === opts.componentId
+      );
+      const zTop = state.chartWindows.reduce((m, w) => Math.max(m, w.zIndex), 0) + 1;
+      if (existing) {
+        return {
+          chartWindows: state.chartWindows.map((w) =>
+            w.id === existing.id
+              ? {
+                  ...w,
+                  zIndex: zTop,
+                  title: opts.title ?? w.title,
+                  skillContent: { componentId: opts.componentId, props: opts.props ?? w.skillContent?.props },
+                }
+              : w
+          ),
+          focusedWindowId: existing.id,
+        };
+      }
+      // New window — cascade from the last one. Skill windows default
+      // to larger sizes than charts because they're usually data-heavy
+      // (tables, lists, debate threads).
+      const lastW = state.chartWindows[state.chartWindows.length - 1];
+      const x = lastW ? Math.min(lastW.x + 32, 400) : 40;
+      const y = lastW ? Math.min(lastW.y + 32, 300) : 40;
+      const newWindow = {
+        id: wid,
+        kind: "skill" as const,
+        datasetId: null,
+        skillContent: { componentId: opts.componentId, props: opts.props },
+        x, y,
+        width: opts.width ?? 640,
+        height: opts.height ?? 480,
+        zIndex: zTop,
+        title: opts.title,
       };
       return {
         chartWindows: [...state.chartWindows, newWindow],

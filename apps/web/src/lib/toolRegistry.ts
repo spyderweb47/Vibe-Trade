@@ -74,16 +74,65 @@ const executors: Record<string, ToolExecutor> = {
   },
 
   // ─── bottom_panel.* ─────────────────────────────────────────────────────
+  // activate_tab is double-dispatched: it still updates the legacy
+  // bottom-panel tab (for users who prefer that view) AND auto-spawns
+  // a Canvas floating window with the same content. Users can close
+  // either or both — the Canvas window is the primary surface per
+  // the product direction.
   "bottom_panel.activate_tab": (tabId, ctx) => {
     if (typeof tabId !== "string") {
       console.warn(`[skill:${ctx.skillId}] bottom_panel.activate_tab expected a string, got`, typeof tabId);
       return;
     }
-    if (!_sink.setBottomPanelTab) {
-      useStore.setState({ pendingBottomPanelTab: tabId } as Record<string, unknown>);
+    // Update bottom panel as before (non-blocking, may no-op if sink unregistered)
+    if (_sink.setBottomPanelTab) _sink.setBottomPanelTab(tabId);
+    else useStore.setState({ pendingBottomPanelTab: tabId } as Record<string, unknown>);
+
+    // Look up the component from the active skill's output_tabs
+    // declaration — skills tag each tab with a component id we can
+    // reuse for the Canvas window. If we can't resolve it, skip the
+    // Canvas spawn silently (bottom-panel path still works).
+    const state = useStore.getState();
+    const skills = state.skills;
+    for (const skill of skills) {
+      const tab = (skill.output_tabs || []).find((t) => t.id === tabId);
+      if (tab) {
+        state.addSkillWindow({
+          componentId: tab.component,
+          title: tab.label || tabId,
+        });
+        break;
+      }
+    }
+  },
+
+  // ─── canvas.* — floating window control ────────────────────────────────
+  "canvas.open_window": (args, ctx) => {
+    // Skills can also explicitly spawn a Canvas skill-output window via
+    // this tool. Payload: { componentId: string, title?: string,
+    //                       width?: number, height?: number, props?: object }
+    if (!args || typeof args !== "object") {
+      console.warn(`[skill:${ctx.skillId}] canvas.open_window expected an object`);
       return;
     }
-    _sink.setBottomPanelTab(tabId);
+    const payload = args as {
+      componentId?: string;
+      title?: string;
+      width?: number;
+      height?: number;
+      props?: Record<string, unknown>;
+    };
+    if (!payload.componentId) {
+      console.warn(`[skill:${ctx.skillId}] canvas.open_window: missing componentId`);
+      return;
+    }
+    useStore.getState().addSkillWindow({
+      componentId: payload.componentId,
+      title: payload.title,
+      width: payload.width,
+      height: payload.height,
+      props: payload.props,
+    });
   },
 
   "bottom_panel.set_data": (args, ctx) => {

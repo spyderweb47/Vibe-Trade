@@ -17,14 +17,19 @@ import { RunStatsTab } from "./tabs/RunStatsTab";
 import { HistoricNewsTab } from "./tabs/HistoricNewsTab";
 
 /**
- * Bottom-panel component registry.
+ * Skill-output component registry.
  *
  * Each skill's SKILL.md declares `output_tabs`, where each tab specifies
- * a `component` string. That string is looked up here. To add a new tab
- * component, import it and add an entry to this map, then reference it
- * from a skill's frontmatter.
+ * a `component` string. That string is looked up here. The same registry
+ * powers BOTH the legacy BottomPanel tabs AND the newer Canvas floating
+ * windows — any component here can be spawned as a Canvas window via
+ * `addSkillWindow(componentId, ...)` or rendered as a bottom tab via
+ * the skill's `output_tabs` declaration.
+ *
+ * To add a new output component: import it, add an entry here, then
+ * reference the key from a skill's frontmatter.
  */
-export const BOTTOM_PANEL_COMPONENTS: Record<string, React.ComponentType> = {
+export const SKILL_OUTPUT_COMPONENTS: Record<string, React.ComponentType> = {
   PatternContent: () => <PatternContent />,
   PortfolioAnalysis,
   TradeList,
@@ -35,6 +40,9 @@ export const BOTTOM_PANEL_COMPONENTS: Record<string, React.ComponentType> = {
   RunStatsTab,
   HistoricNewsTab,
 };
+
+// Legacy alias — callers that used the old name keep working.
+export const BOTTOM_PANEL_COMPONENTS = SKILL_OUTPUT_COMPONENTS;
 
 const PLAYGROUND_TABS = ["Positions", "Open Orders", "Trade History", "Wallet"];
 

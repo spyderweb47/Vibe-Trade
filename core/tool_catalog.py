@@ -23,7 +23,8 @@ Categories (prefixes):
   chart            — chart interactions (draw, highlight, focus, timeframe)
   chart.drawing    — specific drawing-tool activations
   chatbox.card     — inline cards injected into the chat flow
-  bottom_panel     — bottom panel tab + data control
+  bottom_panel     — bottom panel tab + data control (legacy, auto-doubled to canvas)
+  canvas           — Canvas floating-window spawning (primary output surface)
   script_editor    — code editor load/run
   data             — read/write application data (indicators, datasets)
   simulation       — multi-agent debate / swarm intelligence
@@ -187,8 +188,31 @@ TOOL_CATALOG: List[ToolDef] = [
         id="bottom_panel.activate_tab",
         name="Activate Bottom Tab",
         category="bottom_panel",
-        description="Switch the bottom panel to a specific tab id (must be contributed by an active skill).",
+        description="Switch the bottom panel to a specific tab id (must be contributed by an active skill). "
+                    "Also auto-spawns a floating Canvas window with the same content, since the Canvas is now "
+                    "the primary output surface — the bottom panel is a secondary fallback view.",
         input_schema={"type": "string"},
+    ),
+
+    # ─── canvas.* — Canvas floating-window control ──────────────────────
+    ToolDef(
+        id="canvas.open_window",
+        name="Open Canvas Window",
+        category="canvas",
+        description="Spawn a floating skill-output window on the Canvas. Preferred replacement for "
+                    "bottom_panel.activate_tab. Dedupes by componentId — re-running a skill reuses "
+                    "its window instead of stacking new ones.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "componentId": "string — key in SKILL_OUTPUT_COMPONENTS registry",
+                "title": "string (optional)",
+                "width": "number (optional, default 640)",
+                "height": "number (optional, default 480)",
+                "props": "object (optional, forwarded to the component)",
+            },
+        },
+        arg_style="object",
     ),
     ToolDef(
         id="bottom_panel.set_data",

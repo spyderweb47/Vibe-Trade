@@ -5,6 +5,7 @@ import { Rnd } from "react-rnd";
 import { useStore } from "@/store/useStore";
 import { Chart } from "@/components/Chart";
 import { NewsArticleWindow } from "./NewsArticleWindow";
+import { SKILL_OUTPUT_COMPONENTS } from "@/components/BottomPanel";
 import type { ChartWindow as ChartWindowType } from "@/types";
 
 interface Props {
@@ -303,7 +304,19 @@ function WindowBody({ kind, w, data, patternMatches, appMode }: WindowBodyProps)
     return w.newsItem ? <NewsArticleWindow item={w.newsItem} /> : <EmptyNewsState />;
   }
   if (kind === "skill") {
-    return <SkillContentPlaceholder />;
+    const componentId = w.skillContent?.componentId;
+    if (!componentId) return <SkillContentPlaceholder msg="No component configured" />;
+    const Cmp = SKILL_OUTPUT_COMPONENTS[componentId];
+    if (!Cmp) return <SkillContentPlaceholder msg={`Unknown component: ${componentId}`} />;
+    // Skill output components read live state from Zustand directly —
+    // they don't need props passed through. The optional props object
+    // on skillContent is reserved for future-proofing (per-instance
+    // config like "show only this symbol's matches").
+    return (
+      <div className="h-full w-full overflow-auto" style={{ background: "var(--bg)" }}>
+        <Cmp />
+      </div>
+    );
   }
   // Default: chart
   if (w.datasetId && data.length > 0) {
@@ -368,13 +381,13 @@ function EmptyNewsState() {
   );
 }
 
-function SkillContentPlaceholder() {
+function SkillContentPlaceholder({ msg }: { msg: string }) {
   return (
     <div
       className="flex h-full w-full items-center justify-center p-6 text-center uppercase"
       style={{ color: "var(--text-muted)", fontSize: "10px" }}
     >
-      Skill output rendering not yet wired — Phase 3
+      {msg}
     </div>
   );
 }
