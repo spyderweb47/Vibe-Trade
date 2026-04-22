@@ -14,7 +14,7 @@
  *   3. It appears in the Add-Widget gallery automatically
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useStore } from "@/store/useStore";
 import { fetchNews, fetchMarketData, type NewsItem, type FetchedDataset } from "@/lib/api";
 
@@ -111,71 +111,195 @@ function EmptyMsg({ msg }: { msg: string }) {
   );
 }
 
-/* ─── Shared quote-fetch hook ───────────────────────────────────────── */
-// Each market-data widget can call useQuote(symbol) and get back
-// {loading, error, bars, dataset} — one fetch per symbol via the
-// backend /fetch-data endpoint, cached in module state so re-renders
-// don't re-fetch. Refreshes every 5 min.
+/* ─── Shared quote-fetch layer ──────────────────────────────────────── */
+// Live price feed:
+//   - One fetch per unique symbol across the whole app (deduped via the
+//     module-level _quoteCache + in-flight promise map)
+//   - Every symbol re-polls at QUOTE_POLL_INTERVAL_MS so widgets feel
+//     real-time. Flagged "isLive" on the state so widgets can animate
+//     tick-flashes on price change.
+//   - Subscribers (widgets) are notified via a simple observer pattern —
+//     useQuote() registers a listener, unmount unregisters it. First
+//     subscriber for a symbol kicks off the poll loop; last unsubscriber
+//     tears it down.
+
+const QUOTE_POLL_INTERVAL_MS = 15_000;   // 15s — frequent but gentle
+const QUOTE_STALE_MS = 60_000;            // older than 1 min counts as stale
+
+interface QuoteSnapshot {
+  loading: boolean;
+  error: string | null;
+  data: FetchedDataset | null;
+  fetchedAt: number;        // unix ms when last successful fetch landed
+}
+
+const _quoteCache = new Map<string, QuoteSnapshot>();
+const _quoteInflight = new Map<string, Promise<FetchedDataset>>();
+const _quoteListeners = new Map<string, Set<(s: QuoteSnapshot) => void>>();
+const _quotePollTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+function _notify(symbol: string) {
+  const snap = _quoteCache.get(symbol);
+  if (!snap) return;
+  const subs = _quoteListeners.get(symbol);
+  if (subs) subs.forEach((fn) => fn(snap));
+}
+
+async function _doFetch(symbol: string): Promise<void> {
+  // Dedupe: if a fetch is already in flight for this symbol, wait on it
+  if (_quoteInflight.has(symbol)) {
+    try { await _quoteInflight.get(symbol); } catch { /* swallow — our listener already got notified */ }
+    return;
+  }
+
+  console.log(`[dashboard] fetching quote for ${symbol}`);
+  const promise = fetchMarketData({ symbol, interval: "1d", limit: 2 });
+  _quoteInflight.set(symbol, promise);
+
+  try {
+    const data = await promise;
+    _quoteCache.set(symbol, {
+      loading: false,
+      error: null,
+      data,
+      fetchedAt: Date.now(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[dashboard] quote fetch failed for ${symbol}:`, msg);
+    // Keep previously successful data if we have it, just update the
+    // error flag — "stale but visible" > "error wipes the price".
+    const prev = _quoteCache.get(symbol);
+    _quoteCache.set(symbol, {
+      loading: false,
+      error: msg,
+      data: prev?.data ?? null,
+      fetchedAt: prev?.fetchedAt ?? 0,
+    });
+  } finally {
+    _quoteInflight.delete(symbol);
+    _notify(symbol);
+  }
+}
+
+function _ensurePoller(symbol: string) {
+  if (_quotePollTimers.has(symbol)) return;
+  const id = setInterval(() => { _doFetch(symbol); }, QUOTE_POLL_INTERVAL_MS);
+  _quotePollTimers.set(symbol, id);
+}
+
+function _teardownPoller(symbol: string) {
+  const id = _quotePollTimers.get(symbol);
+  if (id != null) {
+    clearInterval(id);
+    _quotePollTimers.delete(symbol);
+  }
+}
 
 interface QuoteState {
   loading: boolean;
   error: string | null;
   data: FetchedDataset | null;
+  fetchedAt: number;
   refetch: () => void;
 }
 
-const _quoteCache = new Map<string, { ts: number; data: FetchedDataset }>();
-const QUOTE_TTL_MS = 5 * 60_000;
-
 function useQuote(symbol: string | null | undefined): QuoteState {
-  const [state, setState] = useState<Omit<QuoteState, "refetch">>({
-    loading: !!symbol,
-    error: null,
-    data: null,
+  const [snap, setSnap] = useState<QuoteSnapshot>(() => {
+    if (!symbol) return { loading: false, error: null, data: null, fetchedAt: 0 };
+    const cached = _quoteCache.get(symbol);
+    return cached ?? { loading: true, error: null, data: null, fetchedAt: 0 };
   });
-  // Bump this to force-refetch, bypassing the cache.
-  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (!symbol) {
-      setState({ loading: false, error: null, data: null });
+      setSnap({ loading: false, error: null, data: null, fetchedAt: 0 });
       return;
     }
-    let cancelled = false;
 
-    // Cache hit only when reloadKey === 0 (initial); otherwise bypass
-    if (reloadKey === 0) {
-      const cached = _quoteCache.get(symbol);
-      if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
-        setState({ loading: false, error: null, data: cached.data });
-        return;
-      }
+    // Subscribe
+    let subs = _quoteListeners.get(symbol);
+    if (!subs) {
+      subs = new Set();
+      _quoteListeners.set(symbol, subs);
+    }
+    subs.add(setSnap);
+
+    // Sync from cache if present
+    const cached = _quoteCache.get(symbol);
+    if (cached) setSnap(cached);
+    else setSnap({ loading: true, error: null, data: null, fetchedAt: 0 });
+
+    // Kick off an immediate fetch if cache is missing or stale
+    const now = Date.now();
+    if (!cached || now - cached.fetchedAt > QUOTE_STALE_MS) {
+      _doFetch(symbol);
     }
 
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-    // Console log helps users diagnose when widgets fail — the exact
-    // endpoint hit + symbol show up in devtools network tab cross-referenced.
-    console.log(`[dashboard] fetching quote for ${symbol}`);
-    fetchMarketData({ symbol, interval: "1d", limit: 2 })
-      .then((ds) => {
-        if (cancelled) return;
-        _quoteCache.set(symbol, { ts: Date.now(), data: ds });
-        setState({ loading: false, error: null, data: ds });
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn(`[dashboard] quote fetch failed for ${symbol}:`, msg);
-        setState({
-          loading: false,
-          error: msg,
-          data: null,
-        });
-      });
-    return () => { cancelled = true; };
-  }, [symbol, reloadKey]);
+    // Start polling (idempotent)
+    _ensurePoller(symbol);
 
-  return { ...state, refetch: () => setReloadKey((k) => k + 1) };
+    return () => {
+      const set = _quoteListeners.get(symbol);
+      if (set) {
+        set.delete(setSnap);
+        if (set.size === 0) {
+          _quoteListeners.delete(symbol);
+          // Last listener gone — stop the poll loop to save work.
+          // Keep the cached snapshot around for fast remount.
+          _teardownPoller(symbol);
+        }
+      }
+    };
+  }, [symbol]);
+
+  const refetch = useCallback(() => {
+    if (symbol) _doFetch(symbol);
+  }, [symbol]);
+
+  return {
+    loading: snap.loading,
+    error: snap.error,
+    data: snap.data,
+    fetchedAt: snap.fetchedAt,
+    refetch,
+  };
+}
+
+/* ─── Live-age counter hook — ticks every second ────────────────────── */
+// Used by widgets to render "Xs ago" under the price without triggering
+// a re-fetch. Keyed on fetchedAt — any widget that wants a live clock
+// can just read this.
+function useSecondsAgo(fetchedAt: number): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  if (!fetchedAt) return 0;
+  return Math.max(0, Math.floor((now - fetchedAt) / 1000));
+}
+
+/* ─── Price tick-flash helper ──────────────────────────────────────── */
+// Returns a className to apply tick-up/tick-down animation (defined in
+// globals.css) briefly whenever the price changes vs. the previous
+// render.
+function useTickFlash(price: number | null | undefined): string {
+  const prev = useRef<number | null>(null);
+  const [cls, setCls] = useState<string>("");
+
+  useEffect(() => {
+    if (price == null) return;
+    if (prev.current != null && prev.current !== price) {
+      const next = price > prev.current ? "tick-up" : "tick-down";
+      setCls(next);
+      const id = setTimeout(() => setCls(""), 200);
+      return () => clearTimeout(id);
+    }
+    prev.current = price;
+  }, [price]);
+
+  return cls;
 }
 
 /* ─── 1. Stock Quote — self-fetches by configured symbol ───────────── */
@@ -192,10 +316,16 @@ function StockQuoteWidget({ config }: { config: Record<string, unknown> }) {
   const activeSymbol = activeDs?.metadata?.symbol ? String(activeDs.metadata.symbol) : null;
   const symbol = configSymbol || activeSymbol || "AAPL";
 
-  const { loading, error, data, refetch } = useQuote(symbol);
+  const { loading, error, data, fetchedAt, refetch } = useQuote(symbol);
+  const lastClose = data?.bars?.[data.bars.length - 1]?.close ?? null;
+  const flashCls = useTickFlash(lastClose);
+  const secondsAgo = useSecondsAgo(fetchedAt);
 
-  if (loading) return <WidgetShell><Loading /></WidgetShell>;
-  if (error) return <WidgetShell><ErrorMsg msg={error} onRetry={refetch} /></WidgetShell>;
+  // Only show loading on the VERY first render when we have no data at all.
+  // Once a price has been fetched, subsequent poll fetches update in place —
+  // the user sees the price the whole time, not a "Loading…" flash.
+  if (!data && loading) return <WidgetShell><Loading /></WidgetShell>;
+  if (!data && error) return <WidgetShell><ErrorMsg msg={error} onRetry={refetch} /></WidgetShell>;
   if (!data || !data.bars || data.bars.length === 0) {
     return <WidgetShell><EmptyMsg msg={`No data for ${symbol}`} /></WidgetShell>;
   }
@@ -206,10 +336,11 @@ function StockQuoteWidget({ config }: { config: Record<string, unknown> }) {
   const change = prevBar ? lastBar.close - prevBar.close : 0;
   const changePct = prevBar && prevBar.close ? (change / prevBar.close) * 100 : 0;
   const up = change >= 0;
+  const stale = secondsAgo > 60;
 
   return (
     <WidgetShell>
-      <div className="flex flex-1 flex-col justify-center px-3 py-2">
+      <div className={`flex flex-1 flex-col justify-center px-3 py-2 ${flashCls}`}>
         <div className="flex items-baseline gap-2">
           <span className="font-bold uppercase" style={{ color: "var(--accent)", fontSize: "11px" }}>
             {data.symbol || symbol}
@@ -254,6 +385,28 @@ function StockQuoteWidget({ config }: { config: Record<string, unknown> }) {
               {lastBar.volume ? (lastBar.volume / 1e6).toFixed(2) + "M" : "—"}
             </div>
           </div>
+        </div>
+        {/* Live age indicator */}
+        <div
+          className="mt-2 flex items-center gap-1.5 uppercase"
+          style={{ color: "var(--text-muted)", fontSize: "9px" }}
+        >
+          <span
+            className="h-1.5 w-1.5"
+            style={{
+              background: error ? "var(--down)" : stale ? "var(--alert)" : "var(--up)",
+              animation: loading ? "pulse 1s infinite" : undefined,
+            }}
+          />
+          <span>
+            {error
+              ? "error"
+              : loading
+                ? "updating"
+                : secondsAgo < 2
+                  ? "just now"
+                  : `${secondsAgo}s ago`}
+          </span>
         </div>
       </div>
     </WidgetShell>
@@ -446,128 +599,83 @@ const DEFAULT_INDICES = ["^GSPC", "^IXIC", "^DJI", "GC=F", "CL=F", "BTC-USD", "E
 
 function IndicesWidget({ config }: { config: Record<string, unknown> }) {
   const symbols = (config?.symbols as string[] | undefined) ?? DEFAULT_INDICES;
-  const [rows, setRows] = useState<Array<{ symbol: string; data: FetchedDataset | null; error: string | null }>>(
-    symbols.map((s) => ({ symbol: s, data: null, error: null }))
-  );
-  const [reloadKey, setReloadKey] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    console.log(`[dashboard] Indices widget fetching ${symbols.length} symbols`);
-
-    // Fire all fetches in parallel. Use the module-level cache so
-    // re-renders or navigations don't re-fetch. Bypass cache when
-    // reloadKey > 0 (user hit retry).
-    Promise.all(
-      symbols.map(async (sym) => {
-        if (reloadKey === 0) {
-          const cached = _quoteCache.get(sym);
-          if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
-            return { symbol: sym, data: cached.data, error: null };
-          }
-        }
-        try {
-          const ds = await fetchMarketData({ symbol: sym, interval: "1d", limit: 2 });
-          _quoteCache.set(sym, { ts: Date.now(), data: ds });
-          return { symbol: sym, data: ds, error: null };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn(`[dashboard] Indices fetch failed for ${sym}:`, msg);
-          return { symbol: sym, data: null, error: msg };
-        }
-      })
-    ).then((results) => {
-      if (!cancelled) setRows(results);
-    });
-
-    return () => { cancelled = true; };
-  }, [symbols, reloadKey]);
-
-  const anyLoaded = rows.some((r) => r.data);
-  const allErrored = rows.every((r) => r.error);
-  const retry = () => setReloadKey((k) => k + 1);
-
-  if (!anyLoaded && !allErrored) {
-    return <WidgetShell><Loading /></WidgetShell>;
-  }
-  if (allErrored) {
-    // Show the first error message as the representative failure.
-    const firstError = rows.find((r) => r.error)?.error || "Unknown error";
-    return (
-      <WidgetShell>
-        <ErrorMsg
-          msg={`All ${rows.length} quote fetches failed. ${firstError}`}
-          onRetry={retry}
-        />
-      </WidgetShell>
-    );
-  }
-
   return (
     <WidgetShell>
       <ul className="flex-1 overflow-y-auto">
-        {rows.map(({ symbol, data, error }) => {
-          if (error) {
-            return (
-              <li
-                key={symbol}
-                className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
-                style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
-              >
-                <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
-                  {symbol}
-                </span>
-                <span className="col-span-8 text-right uppercase" style={{ color: "var(--down)", fontSize: "9px" }}>
-                  FETCH ERROR
-                </span>
-              </li>
-            );
-          }
-          if (!data || !data.bars || data.bars.length === 0) {
-            return (
-              <li
-                key={symbol}
-                className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
-                style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
-              >
-                <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
-                  {symbol}
-                </span>
-                <span className="col-span-8 text-right uppercase" style={{ color: "var(--text-muted)", fontSize: "9px" }}>
-                  loading…
-                </span>
-              </li>
-            );
-          }
-          const bars = data.bars;
-          const last = bars[bars.length - 1];
-          const prev = bars[bars.length - 2];
-          const change = prev ? last.close - prev.close : 0;
-          const changePct = prev && prev.close ? (change / prev.close) * 100 : 0;
-          const up = change >= 0;
-          return (
-            <li
-              key={symbol}
-              className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
-              style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
-            >
-              <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
-                {symbol}
-              </span>
-              <span className="col-span-3 text-right" style={{ color: "var(--text-secondary)" }}>
-                {last.close.toFixed(2)}
-              </span>
-              <span className="col-span-2 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
-                {up ? "+" : ""}{change.toFixed(2)}
-              </span>
-              <span className="col-span-3 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
-                {up ? "+" : ""}{changePct.toFixed(2)}%
-              </span>
-            </li>
-          );
-        })}
+        {symbols.map((sym) => (
+          <IndicesRow key={sym} symbol={sym} />
+        ))}
       </ul>
     </WidgetShell>
+  );
+}
+
+function IndicesRow({ symbol }: { symbol: string }) {
+  // Each row is its own useQuote subscriber. Polling, tick-flash, and
+  // age tracking are per-symbol so one slow feed doesn't hold up the
+  // rest.
+  const { loading, error, data } = useQuote(symbol);
+  const lastClose = data?.bars?.[data.bars.length - 1]?.close ?? null;
+  const flashCls = useTickFlash(lastClose);
+
+  // Error / loading / no-data — still show the symbol so the user
+  // knows what's in the widget, just with a status label instead of
+  // a price.
+  if (error && !data) {
+    return (
+      <li
+        className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
+        style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
+        title={error}
+      >
+        <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
+          {symbol}
+        </span>
+        <span className="col-span-8 text-right uppercase" style={{ color: "var(--down)", fontSize: "9px" }}>
+          FETCH ERROR
+        </span>
+      </li>
+    );
+  }
+  if (!data || !data.bars || data.bars.length === 0) {
+    return (
+      <li
+        className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
+        style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
+      >
+        <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
+          {symbol}
+        </span>
+        <span className="col-span-8 text-right uppercase" style={{ color: "var(--text-muted)", fontSize: "9px" }}>
+          {loading ? "loading…" : "no data"}
+        </span>
+      </li>
+    );
+  }
+  const bars = data.bars;
+  const last = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  const change = prev ? last.close - prev.close : 0;
+  const changePct = prev && prev.close ? (change / prev.close) * 100 : 0;
+  const up = change >= 0;
+  return (
+    <li
+      className={`grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums ${flashCls}`}
+      style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
+    >
+      <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
+        {symbol}
+      </span>
+      <span className="col-span-3 text-right" style={{ color: "var(--text-secondary)" }}>
+        {last.close.toFixed(2)}
+      </span>
+      <span className="col-span-2 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
+        {up ? "+" : ""}{change.toFixed(2)}
+      </span>
+      <span className="col-span-3 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
+        {up ? "+" : ""}{changePct.toFixed(2)}%
+      </span>
+    </li>
   );
 }
 
