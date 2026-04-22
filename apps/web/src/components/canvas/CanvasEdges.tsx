@@ -46,6 +46,12 @@ interface EdgeRender {
 }
 
 export function CanvasEdges({ windows }: Props) {
+  // All hooks must run unconditionally — React's rules-of-hooks
+  // require the same hook order on every render. We compute
+  // everything unconditionally and bail with null only at the
+  // return step. An early return above hooks would change the hook
+  // count between renders and throw "rendered fewer hooks than
+  // expected" when the expand state toggles.
   const expandedWindowId = useStore((s) => s.expandedWindowId);
 
   // Subscribe to the live drag/resize pub/sub. Returns a version
@@ -58,15 +64,16 @@ export function CanvasEdges({ windows }: Props) {
     () => 0,  // server snapshot — doesn't matter, canvas is client-only
   );
 
-  // Hide edges when a window is expanded — fullscreen overlay covers
-  // the grid, and edges from hidden windows would clip awkwardly.
-  if (expandedWindowId) return null;
-
   const byId = useMemo(() => {
     const m = new Map<string, ChartWindow>();
     for (const w of windows) m.set(w.id, w);
     return m;
   }, [windows]);
+
+  // Hide edges when a window is expanded — fullscreen overlay covers
+  // the grid and edges from hidden windows would clip awkwardly.
+  // Bail AFTER all hooks have run.
+  if (expandedWindowId) return null;
 
   // Helper: prefer live drag/resize position if present, else fall
   // back to the committed position in the store.
