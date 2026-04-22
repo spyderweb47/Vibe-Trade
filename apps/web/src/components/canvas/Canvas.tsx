@@ -62,16 +62,38 @@ export function Canvas() {
     return () => ro.disconnect();
   }, []);
 
-  // Global keyboard hook for space-to-pan. Only register when Canvas
-  // is actually mounted (page navigation unmounts this component).
+  // Track whether the cursor is inside the canvas viewport. Keyboard
+  // shortcuts (Ctrl+=/-/0) only fire when the cursor is here — so we
+  // don't steal Ctrl+0 from the browser when the user is typing in a
+  // chat input outside the canvas.
+  const cursorInsideRef = useRef(false);
+
+  // Space-to-pan + keyboard zoom shortcuts.
   useEffect(() => {
+    const isTypingTarget = (t: EventTarget | null) => {
+      const el = t as HTMLElement | null;
+      return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+    };
     const down = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
       if (e.code === "Space" && !e.repeat) {
-        const t = e.target as HTMLElement | null;
-        // Don't steal space when typing in inputs / textareas
-        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
         setSpaceDown(true);
         e.preventDefault();
+        return;
+      }
+      // Zoom shortcuts — only when cursor is inside the canvas so we
+      // don't fight the rest of the app's Ctrl+0 semantics.
+      if (!cursorInsideRef.current) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        zoomBy(1.2);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomBy(1 / 1.2);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetView();
       }
     };
     const up = (e: KeyboardEvent) => {
@@ -83,30 +105,81 @@ export function Canvas() {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Ctrl + wheel → zoom at cursor. Clamp scale between 0.25 and 2.5.
-  const onWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey && !e.metaKey) return;
-    e.preventDefault();
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    // Cursor position in container coordinates
-    const cx = e.clientX - rect.left;
-    const cy = e.clientY - rect.top;
-    setTransform((prev) => {
-      const delta = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-      const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * delta));
-      // Keep cursor pinned — world point under cursor stays the same.
-      // Container coord = world * scale + offset. Solve for new offset
-      // to preserve the cursor's world anchor.
-      const worldX = (cx - prev.x) / prev.scale;
-      const worldY = (cy - prev.y) / prev.scale;
-      const nextX = cx - worldX * nextScale;
-      const nextY = cy - worldY * nextScale;
-      return { x: nextX, y: nextY, scale: nextScale };
-    });
+  // Native non-passive wheel listener for pan + zoom. Attached here
+  // (not as an onWheel prop) so preventDefault actually works —
+  // otherwise Ctrl+wheel triggers browser zoom on Chrome/Edge.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onWheelNative = (e: WheelEvent) => {
+      // Always preventDefault when cursor is over the canvas. This
+      // stops the page from zooming or scrolling behind us.
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+
+      if (e.ctrlKey || e.metaKey) {
+        // Zoom at cursor
+        setTransform((prev) => {
+          const delta = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+          const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * delta));
+          const worldX = (cx - prev.x) / prev.scale;
+          const worldY = (cy - prev.y) / prev.scale;
+          return {
+            x: cx - worldX * nextScale,
+            y: cy - worldY * nextScale,
+            scale: nextScale,
+          };
+        });
+      } else {
+        // Pan. Shift converts vertical wheel to horizontal pan.
+        const dx = e.shiftKey ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey ? 0 : e.deltaY;
+        setTransform((prev) => ({
+          x: prev.x - dx,
+          y: prev.y - dy,
+          scale: prev.scale,
+        }));
+      }
+    };
+
+    // passive: false is essential for preventDefault() to work.
+    el.addEventListener("wheel", onWheelNative, { passive: false });
+
+    // Track cursor-inside-canvas for keyboard shortcuts
+    const onEnter = () => { cursorInsideRef.current = true; };
+    const onLeave = () => { cursorInsideRef.current = false; };
+    el.addEventListener("pointerenter", onEnter);
+    el.addEventListener("pointerleave", onLeave);
+
+    return () => {
+      el.removeEventListener("wheel", onWheelNative);
+      el.removeEventListener("pointerenter", onEnter);
+      el.removeEventListener("pointerleave", onLeave);
+    };
   }, []);
+
+  // Wheel handling — attached via a native non-passive listener below
+  // (useEffect) so we can preventDefault on Ctrl+wheel reliably.
+  // React's synthetic onWheel is passive by default in some browsers,
+  // which means browser-level page zoom fires before our handler runs.
+  //
+  // Behaviour:
+  //   wheel (no mod)   → pan the canvas (deltaY vertical, deltaX horizontal)
+  //   Shift + wheel    → force horizontal pan (common in designer tools)
+  //   Ctrl/Cmd + wheel → zoom at cursor (scale 0.25×-2.5×)
+  //
+  // When the wheel lands on something scrollable inside a window
+  // (news article body, skill-output list), the browser's native
+  // bubbling handles it — our listener attached to the outer
+  // container only sees events that bubbled past the inner scroll.
 
   // Pan: middle-mouse drag, right-mouse drag, or space+drag.
   const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -212,7 +285,6 @@ export function Canvas() {
         backgroundPosition: gridBgPos,
         cursor,
       }}
-      onWheel={onWheel}
       onPointerDown={onPointerDown}
       onContextMenu={onContextMenu}
     >
@@ -292,7 +364,7 @@ function ZoomToolbar({ scale, onZoomIn, onZoomOut, onFit, onReset }: ZoomToolbar
         className="px-2 uppercase tracking-wider"
         style={{ color: "var(--text-muted)", fontSize: "8px" }}
       >
-        Space · Mid · R-click to pan
+        Scroll to pan · Ctrl+Scroll zoom · Ctrl+0 reset
       </span>
     </div>
   );
