@@ -177,6 +177,16 @@ export interface PlanStep {
   message: string;
   rationale: string;
   context: Record<string, unknown>;
+  /**
+   * OPTIONAL — set by the planner when it wants the skill's output
+   * wired on the Canvas to a specific existing window (usually a
+   * chart). The planner receives the current canvas state as context
+   * and can reference a window id here. planExecutor uses this to
+   * override the "focused chart" auto-wiring heuristic, which fails
+   * in multi-step plans where focus drifts to newly-spawned skill
+   * outputs between steps.
+   */
+  canvas_source_id?: string | null;
 }
 
 export interface PlanResult {
@@ -193,10 +203,18 @@ export interface PlanResult {
  *   to ONLY these skill ids. Honors the user's explicit chip selection so
  *   the planner can't emit steps for skills the user deselected.
  */
+export interface PlanCanvasWindow {
+  id: string;
+  kind: string;
+  symbol?: string | null;
+  title?: string | null;
+}
+
 export async function getPlan(
   message: string,
   context?: Record<string, unknown>,
   availableSkills?: string[],
+  canvasWindows?: PlanCanvasWindow[],
 ): Promise<PlanResult> {
   return request('/plan', {
     method: 'POST',
@@ -204,6 +222,7 @@ export async function getPlan(
       message,
       context: context || {},
       available_skills: availableSkills || [],
+      canvas_windows: canvasWindows || [],
     }),
   });
 }

@@ -144,7 +144,20 @@ export function RightSidebar() {
         // Pass undefined → planner sees all registered skills. See
         // rationale comment above.
         void skillCount; // kept for any future "show-me-a-warning" logic
-        const planResult = await getPlan(text, undefined, undefined);
+        // Snapshot current Canvas so the planner can choose
+        // canvas_source_id per step — picking which chart each skill
+        // output should wire from. Only chart-kind windows expose a
+        // symbol; skill / news send title only.
+        const canvasWindows = useStore.getState().chartWindows.map((w) => {
+          const ds = useStore.getState().datasets.find((d) => d.id === w.datasetId);
+          return {
+            id: w.id,
+            kind: (w.kind ?? "chart") as string,
+            symbol: ds?.metadata?.symbol ? String(ds.metadata.symbol) : null,
+            title: w.title ?? null,
+          };
+        });
+        const planResult = await getPlan(text, undefined, undefined, canvasWindows);
         if (planResult.steps && planResult.steps.length > 0) {
           // Hand the interim planning trace off to the executor — it
           // will mutate the same trace card in place to show per-step

@@ -49,10 +49,27 @@ The shape MUST be:
       "skill": "<skill_id from the list above>",
       "message": "<self-contained natural-language task for that skill>",
       "rationale": "<one short sentence explaining why this step>",
-      "context": {{ /* optional per-step context overrides */ }}
+      "context": {{ /* optional per-step context overrides */ }},
+      "canvas_source_id": "<window id from the Canvas state table, or omit>"
     }}
   ]
 }}
+
+`canvas_source_id` — When this step will produce a skill-output window
+on the Canvas, set this to the id of the chart window its output is
+DERIVED from. The frontend uses it to draw a provenance arrow from
+that chart to the new skill output, so the user can see the
+data-flow relationship at a glance. Rules:
+  - Only chart-kind windows should be sources (not skill / news).
+  - For data_fetcher steps, OMIT the field — data_fetcher creates a
+    chart root, it doesn't wire from anything.
+  - For the FIRST skill step in a plan that also includes a
+    data_fetcher earlier, you can omit this too — the frontend will
+    auto-wire to the chart that data_fetcher just created.
+  - For LATER steps in a multi-skill plan, explicitly set this to
+    the same chart id so all the skill outputs fan out from the
+    SAME chart rather than chaining off each other.
+  - When there are no chart windows on the Canvas, omit entirely.
 
 ## Rules
 
@@ -142,16 +159,41 @@ def _strip_fences(s: str) -> str:
     return s.strip()
 
 
+def _format_canvas_windows(canvas_windows: Optional[List[Dict[str, Any]]]) -> str:
+    """Render the current Canvas state as a planner-readable table.
+
+    Output shape:
+        | id      | kind  | symbol | title              |
+        | w_abc   | chart | AAPL   | AAPL               |
+        | w_def   | skill | -      | Pattern (pattern)  |
+
+    Used by the LLM to choose a `canvas_source_id` for each step so
+    skill outputs are wired to the correct chart. Empty string when
+    there are no windows (planner skips wiring in that case).
+    """
+    if not canvas_windows:
+        return ""
+    rows = ["| id | kind | symbol | title |", "|---|---|---|---|"]
+    for w in canvas_windows:
+        rows.append(
+            f"| {w.get('id', '?')} | {w.get('kind', '?')} "
+            f"| {w.get('symbol') or '-'} | {w.get('title') or '-'} |"
+        )
+    return "\n".join(rows)
+
+
 def plan(
     message: str,
     max_steps: int = 5,
     available_skills: Optional[List[str]] = None,
+    canvas_windows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Build an execution plan for a multi-skill request.
 
     Returns a list of validated step dicts:
-        [{"skill": str, "message": str, "rationale": str, "context": dict}, ...]
+        [{"skill": str, "message": str, "rationale": str, "context": dict,
+          "canvas_source_id": str | None}, ...]
 
     Args:
         message: The user's request
@@ -159,6 +201,11 @@ def plan(
         available_skills: If provided and non-empty, restricts the planner to
             ONLY these skill ids — respects the user's explicit skill
             selection. When None/empty, all registered skills are available.
+        canvas_windows: Current Canvas state (list of {id, kind, symbol, title}).
+            The planner uses this to choose a `canvas_source_id` for each step
+            so the resulting skill-output window is wired to the correct
+            chart on the Canvas, instead of falling back to whatever window
+            happens to be focused when the step runs.
 
     Returns an empty list if:
       - The LLM is unavailable
@@ -179,7 +226,22 @@ def plan(
     if not skills:
         return []
 
-    prompt = PLAN_SYSTEM_PROMPT.format(skills_doc=_format_skills_doc(skills))
+    canvas_block = _format_canvas_windows(canvas_windows)
+    canvas_section = (
+        f"\n\n## Current Canvas state\n\n"
+        f"The user has these windows open on the Canvas right now. When a step\n"
+        f"produces a skill-output window, set `canvas_source_id` to the id of\n"
+        f"the chart window its output should be wired from. This draws a\n"
+        f"provenance arrow on the Canvas so the user sees WHERE the output\n"
+        f"came from. Prefer CHART-kind windows as sources. If there are no\n"
+        f"chart windows, omit `canvas_source_id` — the skill's output will\n"
+        f"render without an incoming wire.\n\n"
+        f"{canvas_block}\n"
+        if canvas_block
+        else ""
+    )
+
+    prompt = PLAN_SYSTEM_PROMPT.format(skills_doc=_format_skills_doc(skills)) + canvas_section
 
     try:
         raw = chat_completion(
@@ -235,11 +297,25 @@ def plan(
             )
             continue
 
+        # Validate canvas_source_id — only accept if it matches a known
+        # canvas window id. Prevents the LLM from hallucinating ids.
+        raw_source = step.get("canvas_source_id")
+        canvas_source_id: Optional[str] = None
+        if isinstance(raw_source, str) and raw_source.strip():
+            valid_window_ids = {
+                (w.get("id") or "")
+                for w in (canvas_windows or [])
+                if isinstance(w, dict)
+            }
+            if raw_source.strip() in valid_window_ids:
+                canvas_source_id = raw_source.strip()
+
         validated.append({
             "skill": skill_id,
             "message": msg.strip(),
             "rationale": str(step.get("rationale", "")).strip(),
             "context": step.get("context") if isinstance(step.get("context"), dict) else {},
+            "canvas_source_id": canvas_source_id,
         })
 
     # If the LLM returned nothing usable, fall back to keyword-based
@@ -377,5 +453,9 @@ def _keyword_fallback(message: str, valid_ids: set) -> Optional[Dict[str, Any]]:
             "message": message.strip(),
             "rationale": f"keyword match on '{rule['skill']}' (LLM plan empty)",
             "context": {},
+            # Keyword fallback can't pick a canvas source — planExecutor
+            # will use its own heuristic (focused chart / last data_fetcher
+            # chart / most-recent chart).
+            "canvas_source_id": None,
         }
     return None

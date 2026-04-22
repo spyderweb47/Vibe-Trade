@@ -13,6 +13,7 @@ import type {
 import type { Drawing, DrawingType } from '@/lib/chart-primitives/drawingTypes';
 import { resampleToTimeframe, resampleOHLC } from '@/lib/csv/resampleOHLC';
 import type { SkillMetadata } from '@/lib/api';
+import { getCanvasSourceOverride } from '@/lib/canvasSourceOverride';
 
 // ─── Conversations persistence ────────────────────────────────────────────
 // Conversations are saved to localStorage so they survive page reloads.
@@ -1022,15 +1023,45 @@ export const useStore = create<AppState>((set, get) => ({
       ? crypto.randomUUID()
       : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     set((state) => {
-      // Source resolution — explicit > focused-chart-fallback. We
-      // only auto-wire from CHART windows (skill -> skill chains
-      // aren't common yet and would clutter the provenance graph).
+      // Source resolution priority:
+      //   1. Explicit opts.sources (caller-provided, from the planner)
+      //   2. Module-level override (planExecutor sets it per step)
+      //   3. Currently-focused chart window
+      //   4. Most-recently focused chart (highest zIndex among charts)
+      //
+      // Only CHART-kind windows are used as sources — skill-to-skill
+      // chains aren't rendered (yet) and would clutter the provenance
+      // graph. Previously the logic only did step 3, which failed
+      // after the first skill run because focus had moved to the
+      // newly-spawned skill window. Steps 2 and 4 below catch that
+      // case.
       let sources = opts.sources;
       if (!sources || sources.length === 0) {
-        const focusedWin = state.chartWindows.find(
+        // 2. Planner override (set per-step by planExecutor). The
+        //    override is a window id chosen by the multi-step
+        //    planner or derived from "the chart this step's data
+        //    came from".
+        const override = getCanvasSourceOverride();
+        if (override && state.chartWindows.some((w) => w.id === override)) {
+          sources = [override];
+        }
+      }
+      if (!sources || sources.length === 0) {
+        // 3. Currently-focused chart window
+        const focusedChart = state.chartWindows.find(
           (w) => w.id === state.focusedWindowId && (w.kind ?? "chart") === "chart"
         );
-        sources = focusedWin ? [focusedWin.id] : [];
+        if (focusedChart) sources = [focusedChart.id];
+      }
+      if (!sources || sources.length === 0) {
+        // 4. Highest-zIndex chart (= most-recently focused chart)
+        const chartWindows = state.chartWindows.filter((w) => (w.kind ?? "chart") === "chart");
+        if (chartWindows.length > 0) {
+          const top = chartWindows.reduce((best, w) => (w.zIndex > best.zIndex ? w : best), chartWindows[0]);
+          sources = [top.id];
+        } else {
+          sources = [];
+        }
       }
       const edgeLabel = opts.edgeLabel ?? _edgeLabelForComponent(opts.componentId);
 

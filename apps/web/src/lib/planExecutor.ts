@@ -26,6 +26,10 @@ import { executePatternScript } from "@/lib/scriptExecutor";
 import { executeStrategy } from "@/lib/strategyExecutor";
 import { useStore } from "@/store/useStore";
 import { runToolCalls } from "@/lib/toolRegistry";
+import {
+  setCanvasSourceOverride,
+  clearCanvasSourceOverride,
+} from "@/lib/canvasSourceOverride";
 import type { StrategyConfig, TraceStep, TraceSubStep, TraceData } from "@/types";
 
 /**
@@ -311,6 +315,48 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
       .filter((id): id is string => Boolean(id));
   };
 
+  // Track the chart window that "belongs to" the most recent data
+  // fetch in this plan run. Used as the default source for any
+  // subsequent skill window the plan spawns — so a
+  // data_fetcher → historic_news → predict_analysis chain wires
+  // historic_news AND predict_analysis both back to the chart that
+  // data_fetcher created, regardless of what the user focused in
+  // between steps.
+  let lastDataFetchChartId: string | null = null;
+
+  /** Resolve the chart window id this step's output should wire
+   *  back to. Priority (highest first):
+   *    1. planner-provided step.canvas_source_id (explicit intent)
+   *    2. lastDataFetchChartId set by a prior data_fetcher step in
+   *       this plan run
+   *    3. focused chart window at step-start
+   *    4. highest-z chart window (= most-recently focused chart)
+   *    5. any chart window at all
+   *  Returns null only when NO chart windows exist anywhere — in
+   *  which case the skill's output has no source and renders with
+   *  no incoming wire (which is correct for charts being born
+   *  themselves). */
+  const resolveSourceChart = (step: PlanStep): string | null => {
+    const state = useStore.getState();
+    const charts = state.chartWindows.filter((w) => (w.kind ?? "chart") === "chart");
+    if (charts.length === 0) return null;
+
+    // 1. planner hint
+    if (step.canvas_source_id && charts.some((c) => c.id === step.canvas_source_id)) {
+      return step.canvas_source_id;
+    }
+    // 2. data_fetcher-established chart from earlier in this plan
+    if (lastDataFetchChartId && charts.some((c) => c.id === lastDataFetchChartId)) {
+      return lastDataFetchChartId;
+    }
+    // 3. currently focused chart
+    const focused = charts.find((c) => c.id === state.focusedWindowId);
+    if (focused) return focused.id;
+    // 4. highest-z chart
+    const top = charts.reduce((best, c) => (c.zIndex > best.zIndex ? c : best), charts[0]);
+    return top.id;
+  };
+
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     patchStep(i, { status: "running" });
@@ -326,6 +372,17 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
 
     // Per-step context = accumulated + the planner's per-step overrides
     const stepContext = { ...accumulatedContext, ...(step.context || {}) };
+
+    // Tell addSkillWindow which chart this step's output should wire
+    // to. For data_fetcher steps there's no "source" to wire from
+    // (they produce the chart itself), so we skip the override —
+    // the chart spawns with sources=[] which is correct for roots.
+    if (step.skill !== "data_fetcher") {
+      const sourceChartId = resolveSourceChart(step);
+      setCanvasSourceOverride(sourceChartId);
+    } else {
+      clearCanvasSourceOverride();
+    }
 
     // Generate a unique request_id per step so the backend can
     // publish stage-by-stage progress to /chat/progress/:id.
@@ -427,10 +484,22 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
             await new Promise((r) => setTimeout(r, 250));
             if (useStore.getState().syncedDatasets.has(dsId)) break;
           }
+          // Record the chart window that was just spawned for this
+          // dataset, so subsequent skill steps in this plan wire
+          // their outputs back to it — not to whatever was focused
+          // at plan-start.
+          const chart = useStore.getState().chartWindows.find(
+            (w) => w.datasetId === dsId && (w.kind ?? "chart") === "chart"
+          );
+          if (chart) lastDataFetchChartId = chart.id;
         }
       } else {
         await new Promise((r) => setTimeout(r, 250));
       }
+
+      // Clear the per-step override so anything running AFTER this
+      // step (e.g. auto-runs below) doesn't accidentally inherit it.
+      clearCanvasSourceOverride();
 
       let resultSummary = "";
 
@@ -668,6 +737,7 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
       }
     } catch (err) {
       clearInterval(pollId);
+      clearCanvasSourceOverride();
       if (subStepTimer) clearTimeout(subStepTimer);
       const msg = err instanceof Error ? err.message : String(err);
       patchStep(i, { status: "failed", error: msg, subSteps: undefined });
@@ -676,6 +746,7 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
     }
   }
 
-  // All steps complete
+  // All steps complete — belt-and-suspenders cleanup
+  clearCanvasSourceOverride();
   patchTrace({ status: "done", title: `Plan complete (${steps.length} step${steps.length !== 1 ? "s" : ""})` });
 }

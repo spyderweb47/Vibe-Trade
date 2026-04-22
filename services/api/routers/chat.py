@@ -463,6 +463,18 @@ class FetchDataRequest(BaseModel):
     exchange: str = Field(default="binance", description="ccxt exchange name (binance, coinbase, kraken, okx, ...)")
 
 
+class CanvasWindowState(BaseModel):
+    """One floating window's abbreviated state, passed to the planner so
+    it can reason about Canvas provenance wires. `kind` tells the planner
+    whether this node is a root (chart) or a derived output (skill / news).
+    The planner can reference these ids in a step's canvas_source_id to
+    wire that step's output back to a specific existing window."""
+    id: str
+    kind: str                      # "chart" | "news" | "skill"
+    symbol: str | None = None      # for charts, the ticker symbol
+    title: str | None = None       # human-readable window title
+
+
 class PlanRequest(BaseModel):
     """Request shape for /plan."""
     message: str = Field(..., min_length=1)
@@ -470,6 +482,11 @@ class PlanRequest(BaseModel):
     # If provided and non-empty, the planner will ONLY build plans that use
     # skills from this list. Honors the user's explicit skill selection.
     available_skills: list[str] = Field(default_factory=list)
+    # Current Canvas state — the list of open windows. The planner uses
+    # this to pick a `canvas_source_id` for each step, so skill outputs
+    # are wired to the right chart even when focus has drifted across
+    # intermediate windows during a plan run.
+    canvas_windows: list[CanvasWindowState] = Field(default_factory=list)
 
 
 @router.post("/plan")
@@ -495,9 +512,28 @@ async def make_plan(req: PlanRequest) -> dict:
     """
     from core.agents.planner import plan as build_plan
 
+    # Shape canvas state for the planner — list of chart-kind windows
+    # with their symbols, so the planner can say "wire this step's
+    # output to the AAPL chart (id=w_xxx)". Non-chart windows are
+    # passed too for completeness but the planner will usually route
+    # back to a chart.
+    canvas_windows_payload = [
+        {
+            "id": w.id,
+            "kind": w.kind,
+            "symbol": w.symbol,
+            "title": w.title,
+        }
+        for w in req.canvas_windows
+    ]
+
     # Always plan — even single-skill requests get a plan so the trace UI
     # shows progress. The sub-planner gives real-time insight into every task.
-    steps = build_plan(req.message, available_skills=req.available_skills or None)
+    steps = build_plan(
+        req.message,
+        available_skills=req.available_skills or None,
+        canvas_windows=canvas_windows_payload,
+    )
     return {"steps": steps, "is_multi_step": len(steps) > 0}
 
 
