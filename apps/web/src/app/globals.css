@@ -3,82 +3,169 @@
 @theme inline {
   --color-background: var(--bg);
   --color-foreground: var(--fg);
+  /*  Bloomberg Terminal re-theme:
+   *  Monospace is the DEFAULT body font (authentic terminal feel).
+   *  Inter kept available as --font-sans for news body copy per the
+   *  design doc ("Secondary family: humanist sans for news only").
+   */
+  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", "IBM Plex Mono",
+               "SF Mono", "Menlo", "Consolas", monospace;
   --font-sans: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
-  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", "SF Mono", monospace;
 }
 
-/* ─── Light Mode (Topstep-inspired light) ─── */
-:root {
-  --bg: #f7f7f8;
-  --fg: #0b0b0f;
-  --surface: #ffffff;
-  --surface-2: #f2f2f4;
-  --surface-3: #e8e8ec;
-  --border: #e2e2e6;
-  --border-subtle: #ededf0;
-  --text-primary: #0b0b0f;
-  --text-secondary: #52525b;
-  --text-tertiary: #8b8b93;
-  --text-muted: #b8b8bf;
-  --accent: #ff6b00;
-  --accent-hover: #e25c00;
-  --accent-soft: rgba(255, 107, 0, 0.12);
-  --success: #00b67a;
-  --danger: #ff3b3b;
-  --warning: #ffb020;
-  --chat-user-bg: #f2f2f4;
-  --chat-agent-bg: #ffffff;
-  --chat-agent-border: #e2e2e6;
-  --scrollbar-track: #f2f2f4;
-  --scrollbar-thumb: #c8c8ce;
-  --scrollbar-hover: #9b9ba3;
-}
+/* ─── Bloomberg Terminal Design Tokens ──────────────────────────────
+ * Dark-only. Light theme is replaced with the same values so the
+ * dark-mode toggle doesn't visually break — Bloomberg is a
+ * fundamentally dark interface. The "high contrast" variant from the
+ * design doc's accessibility section lives here too (that's what the
+ * dark theme already is — high contrast on black).
+ */
+:root, html.dark {
+  /* Backgrounds — pure black chrome with near-black surfaces */
+  --bg:           #000000;  /* Main panel background */
+  --surface:      #050505;  /* Panel body */
+  --surface-2:    #0c0c0c;  /* Inactive panel / header strip */
+  --surface-3:    #161616;  /* Hover / selected row */
 
-/* ─── Dark Mode (Topstep-inspired — deep black + signature orange) ─── */
-html.dark {
-  --bg: #050507;
-  --fg: #f4f4f5;
-  --surface: #0d0d10;
-  --surface-2: #17171c;
-  --surface-3: #222228;
-  --border: #26262e;
-  --border-subtle: #1b1b21;
-  --text-primary: #f4f4f5;
-  --text-secondary: #a1a1aa;
-  --text-tertiary: #71717a;
-  --text-muted: #52525b;
-  --accent: #ff6b00;
-  --accent-hover: #ff8420;
-  --accent-soft: rgba(255, 107, 0, 0.15);
-  --success: #00d68f;
-  --danger: #ff4d4d;
-  --warning: #ffb020;
-  --chat-user-bg: #17171c;
-  --chat-agent-bg: #0d0d10;
-  --chat-agent-border: #26262e;
-  --scrollbar-track: #0d0d10;
-  --scrollbar-thumb: #2d2d35;
-  --scrollbar-hover: #40404a;
+  /* Foreground — signature amber + greyscale ladder */
+  --fg:           #e8e8e8;  /* Default body text */
+  --text-primary: #e8e8e8;  /* Tabular data */
+  --text-secondary:#a8a8a8; /* Field labels */
+  --text-tertiary:#707070;  /* Secondary labels, inactive */
+  --text-muted:   #4a4a4a;  /* Grid lines in text form, disabled */
+
+  /* Amber — the Bloomberg signature. Used for chrome, headers,
+   * command prompts, primary CTAs. NOT a "highlight" — it's the
+   * structural voice of the interface. */
+  --accent:        #ff8c00;
+  --accent-hover:  #ffa333;
+  --accent-soft:   rgba(255, 140, 0, 0.12);
+
+  /* Directional price data — green/red ONLY for up/down + bid/ask.
+   * Never used for generic success/error per design rules. */
+  --up:            #00c853;
+  --up-soft:       rgba(0, 200, 83, 0.12);
+  --down:          #ff1744;
+  --down-soft:     rgba(255, 23, 68, 0.12);
+
+  /* Status / info — blue for security mnemonics (hyperlink-style),
+   * yellow for alerts + breaking news (loud but not amber). */
+  --info:          #40a9ff;
+  --alert:         #ffd600;
+
+  /* Legacy token aliases kept so existing components don't break */
+  --success:       var(--up);
+  --danger:        var(--down);
+  --warning:       var(--alert);
+
+  /* Borders — hair-line 1px separators, essentially the only
+   * visual division between panels (no box-shadows, no rounded
+   * corners). */
+  --border:         #2a2a2a;
+  --border-subtle:  #1a1a1a;
+
+  /* Chat — replaces the bubble palette with flat monospace blocks.
+   * User = amber-tinted, agent = subtle dark surface. */
+  --chat-user-bg:       rgba(255, 140, 0, 0.04);
+  --chat-agent-bg:      var(--surface);
+  --chat-agent-border:  var(--border-subtle);
+
+  /* Scrollbar — thin, near-invisible */
+  --scrollbar-track:    #000000;
+  --scrollbar-thumb:    #262626;
+  --scrollbar-hover:    #404040;
+
+  /* Radius — FLAT. Zero-radius is Bloomberg. Utility tokens kept in
+   * case a component truly needs a soft edge (e.g. dropdown popover). */
+  --radius:        0px;
+  --radius-soft:   2px;
 }
 
 body {
   background: var(--bg);
   color: var(--fg);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.5;
-  font-feature-settings: "cv11", "ss01", "ss03";
-  letter-spacing: -0.005em;
+  /* Monospace by default — authentic terminal feel. Switch to
+   * var(--font-sans) via .font-sans class for news body copy. */
+  font-family: var(--font-mono);
+  font-size: 11px;          /* Terminal dense default — design doc spec */
+  line-height: 1.25;         /* Tight for tabular data */
+  letter-spacing: 0;         /* No tracking on monospace */
+  font-feature-settings: "tnum", "zero", "ss01";
+  font-variant-numeric: tabular-nums slashed-zero;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Tabular numerals for all prices, PnL, quantities */
+/* Opt-out: news body copy + long-form reading surfaces use humanist
+ * sans per design doc 5.2 Typography. Apply .font-sans at the root
+ * of the reading surface. */
+.font-sans {
+  font-family: var(--font-sans);
+  line-height: 1.4;
+  letter-spacing: -0.005em;
+}
+
+/* Tabular numerals already on body but reinforced for numeric cells */
 .tabular,
 input[type="number"],
 .font-mono {
-  font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum";
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum", "zero";
+}
+
+/* ─── Tick flash animation (≤200ms, GPU-composited) ─────────────────
+ * Add .tick-up or .tick-down momentarily to a cell to get the
+ * signature green/red flash on data update. Respects reduced-motion. */
+@keyframes tick-flash-up {
+  0%   { background-color: var(--up-soft); }
+  100% { background-color: transparent; }
+}
+@keyframes tick-flash-down {
+  0%   { background-color: var(--down-soft); }
+  100% { background-color: transparent; }
+}
+.tick-up   { animation: tick-flash-up   150ms ease-out; }
+.tick-down { animation: tick-flash-down 150ms ease-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tick-up, .tick-down { animation: none; }
+}
+
+/* ─── Command prompt styling helpers ────────────────────────────────
+ * Use .cmd-line for the fixed top strip on any panel to get the
+ * Bloomberg <SECURITY> <FUNCTION> <GO> look. */
+.cmd-line {
+  height: 24px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 8px;
+}
+.cmd-line input {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: inherit;
+  flex: 1;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+.cmd-line input::placeholder { color: var(--text-tertiary); }
+.cmd-line .go-indicator {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 9px;
+  padding: 1px 4px;
+  border: 1px solid var(--accent);
 }
 
 /* ─── Scrollbar ─── */
@@ -88,7 +175,7 @@ input[type="number"],
 }
 *::-webkit-scrollbar { width: 5px; height: 5px; }
 *::-webkit-scrollbar-track { background: var(--scrollbar-track); }
-*::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb); border-radius: 3px; }
+*::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb); border-radius: 0; }
 *::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-hover); }
 
 /* ─── Prevent layout shift ─── */
@@ -104,26 +191,46 @@ body {
   overflow: hidden;
 }
 
-/* ─── ReactFlow DAG Controls — themed to match dark UI ─── */
+/* ─── Global overrides for Tailwind's rounded-* utilities ───────────
+ * Bloomberg style is FLAT — override the common soft-edge utilities
+ * so existing components instantly look terminal-native without
+ * touching every className. Individual components can opt back in
+ * with inline style={{ borderRadius: 'var(--radius-soft)' }} for
+ * dropdowns / popovers where a hint of softness helps readability. */
+.rounded, .rounded-sm, .rounded-md, .rounded-lg, .rounded-xl,
+.rounded-t, .rounded-b, .rounded-l, .rounded-r,
+.rounded-tl, .rounded-tr, .rounded-bl, .rounded-br {
+  border-radius: 0 !important;
+}
+/* Keep full-circle rounding for avatar / dot primitives */
+.rounded-full { border-radius: 9999px !important; }
+
+/* ─── ReactFlow DAG Controls — Bloomberg re-theme ─── */
 .dag-controls .react-flow__controls-button {
-  background: #1b1b21 !important;
-  border: 1px solid #2a2a35 !important;
-  border-radius: 6px !important;
-  width: 28px !important;
-  height: 28px !important;
+  background: var(--surface-2) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  width: 24px !important;
+  height: 24px !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
-  transition: background 0.15s, border-color 0.15s;
+  transition: background 0.1s, border-color 0.1s;
 }
 .dag-controls .react-flow__controls-button:hover {
-  background: #26262e !important;
-  border-color: #ff6b00 !important;
+  background: var(--surface-3) !important;
+  border-color: var(--accent) !important;
 }
 .dag-controls .react-flow__controls-button svg {
-  fill: #71717a !important;
-  transition: fill 0.15s;
+  fill: var(--text-tertiary) !important;
+  transition: fill 0.1s;
 }
 .dag-controls .react-flow__controls-button:hover svg {
-  fill: #ff6b00 !important;
+  fill: var(--accent) !important;
+}
+
+/* ─── Selection color matches amber chrome ─── */
+::selection {
+  background: var(--accent);
+  color: #000000;
 }
