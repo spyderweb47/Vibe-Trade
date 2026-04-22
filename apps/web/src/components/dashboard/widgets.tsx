@@ -52,14 +52,50 @@ function Loading() {
   );
 }
 
-function ErrorMsg({ msg }: { msg: string }) {
+function ErrorMsg({ msg, onRetry }: { msg: string; onRetry?: () => void }) {
+  // Trim common "API error 500: detail" prefix so the real cause is visible.
+  const shortMsg = msg
+    .replace(/^API error \d+:\s*/i, "")
+    .replace(/^Failed to fetch.*$/, "Can't reach backend")
+    .slice(0, 180);
+
+  const hint =
+    /can.?t reach|networkerror|fetch/i.test(msg) ? "Check that the backend is running (usually port 8001)" :
+    /404/i.test(msg) ? "Endpoint not found — backend may be on the wrong port" :
+    /yfinance|ccxt/i.test(msg) ? "Data provider failed — symbol may be invalid or rate-limited" :
+    "Check the server console for details";
+
   return (
     <div
-      className="flex h-full flex-col items-center justify-center gap-1 px-3 text-center"
-      style={{ color: "var(--down)", fontSize: "10px" }}
+      className="flex h-full flex-col items-center justify-center gap-1.5 px-3 text-center"
+      style={{ fontSize: "10px" }}
     >
-      <span className="font-bold uppercase">Error</span>
-      <span style={{ color: "var(--text-tertiary)", fontSize: "9px" }}>{msg}</span>
+      <span className="font-bold uppercase" style={{ color: "var(--down)" }}>
+        ⚠ Fetch Failed
+      </span>
+      <span
+        className="max-w-full break-words"
+        style={{ color: "var(--text-secondary)", fontSize: "9px" }}
+      >
+        {shortMsg}
+      </span>
+      <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>
+        {hint}
+      </span>
+      {onRetry && (
+        <button
+          onClick={(e) => { e.stopPropagation(); onRetry(); }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="mt-1 px-2 py-0.5 font-bold uppercase transition-colors"
+          style={{
+            background: "var(--accent)",
+            color: "#000000",
+            fontSize: "9px",
+          }}
+        >
+          ⟳ Retry
+        </button>
+      )}
     </div>
   );
 }
@@ -85,17 +121,20 @@ interface QuoteState {
   loading: boolean;
   error: string | null;
   data: FetchedDataset | null;
+  refetch: () => void;
 }
 
 const _quoteCache = new Map<string, { ts: number; data: FetchedDataset }>();
 const QUOTE_TTL_MS = 5 * 60_000;
 
 function useQuote(symbol: string | null | undefined): QuoteState {
-  const [state, setState] = useState<QuoteState>({
+  const [state, setState] = useState<Omit<QuoteState, "refetch">>({
     loading: !!symbol,
     error: null,
     data: null,
   });
+  // Bump this to force-refetch, bypassing the cache.
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (!symbol) {
@@ -104,13 +143,19 @@ function useQuote(symbol: string | null | undefined): QuoteState {
     }
     let cancelled = false;
 
-    const cached = _quoteCache.get(symbol);
-    if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
-      setState({ loading: false, error: null, data: cached.data });
-      return;
+    // Cache hit only when reloadKey === 0 (initial); otherwise bypass
+    if (reloadKey === 0) {
+      const cached = _quoteCache.get(symbol);
+      if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
+        setState({ loading: false, error: null, data: cached.data });
+        return;
+      }
     }
 
-    setState({ loading: true, error: null, data: null });
+    setState((prev) => ({ ...prev, loading: true, error: null }));
+    // Console log helps users diagnose when widgets fail — the exact
+    // endpoint hit + symbol show up in devtools network tab cross-referenced.
+    console.log(`[dashboard] fetching quote for ${symbol}`);
     fetchMarketData({ symbol, interval: "1d", limit: 2 })
       .then((ds) => {
         if (cancelled) return;
@@ -119,16 +164,18 @@ function useQuote(symbol: string | null | undefined): QuoteState {
       })
       .catch((err) => {
         if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[dashboard] quote fetch failed for ${symbol}:`, msg);
         setState({
           loading: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: msg,
           data: null,
         });
       });
     return () => { cancelled = true; };
-  }, [symbol]);
+  }, [symbol, reloadKey]);
 
-  return state;
+  return { ...state, refetch: () => setReloadKey((k) => k + 1) };
 }
 
 /* ─── 1. Stock Quote — self-fetches by configured symbol ───────────── */
@@ -145,10 +192,10 @@ function StockQuoteWidget({ config }: { config: Record<string, unknown> }) {
   const activeSymbol = activeDs?.metadata?.symbol ? String(activeDs.metadata.symbol) : null;
   const symbol = configSymbol || activeSymbol || "AAPL";
 
-  const { loading, error, data } = useQuote(symbol);
+  const { loading, error, data, refetch } = useQuote(symbol);
 
   if (loading) return <WidgetShell><Loading /></WidgetShell>;
-  if (error) return <WidgetShell><ErrorMsg msg={error} /></WidgetShell>;
+  if (error) return <WidgetShell><ErrorMsg msg={error} onRetry={refetch} /></WidgetShell>;
   if (!data || !data.bars || data.bars.length === 0) {
     return <WidgetShell><EmptyMsg msg={`No data for ${symbol}`} /></WidgetShell>;
   }
@@ -311,6 +358,7 @@ function NewsWidget({ config }: { config: Record<string, unknown> }) {
   const [items, setItems] = useState<NewsItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -323,7 +371,9 @@ function NewsWidget({ config }: { config: Record<string, unknown> }) {
           setError(null);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[dashboard] News widget fetch failed:`, msg);
+        if (!cancelled) setError(msg);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -334,10 +384,12 @@ function NewsWidget({ config }: { config: Record<string, unknown> }) {
       cancelled = true;
       clearInterval(id);
     };
-  }, [category]);
+  }, [category, reloadKey]);
+
+  const retry = () => setReloadKey((k) => k + 1);
 
   if (loading && items.length === 0) return <WidgetShell><Loading /></WidgetShell>;
-  if (error) return <WidgetShell><ErrorMsg msg={error} /></WidgetShell>;
+  if (error) return <WidgetShell><ErrorMsg msg={error} onRetry={retry} /></WidgetShell>;
   if (items.length === 0) return <WidgetShell><EmptyMsg msg="No headlines" /></WidgetShell>;
 
   return (
@@ -397,28 +449,31 @@ function IndicesWidget({ config }: { config: Record<string, unknown> }) {
   const [rows, setRows] = useState<Array<{ symbol: string; data: FetchedDataset | null; error: string | null }>>(
     symbols.map((s) => ({ symbol: s, data: null, error: null }))
   );
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    console.log(`[dashboard] Indices widget fetching ${symbols.length} symbols`);
 
     // Fire all fetches in parallel. Use the module-level cache so
-    // re-renders or navigations don't re-fetch.
+    // re-renders or navigations don't re-fetch. Bypass cache when
+    // reloadKey > 0 (user hit retry).
     Promise.all(
       symbols.map(async (sym) => {
-        const cached = _quoteCache.get(sym);
-        if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
-          return { symbol: sym, data: cached.data, error: null };
+        if (reloadKey === 0) {
+          const cached = _quoteCache.get(sym);
+          if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
+            return { symbol: sym, data: cached.data, error: null };
+          }
         }
         try {
           const ds = await fetchMarketData({ symbol: sym, interval: "1d", limit: 2 });
           _quoteCache.set(sym, { ts: Date.now(), data: ds });
           return { symbol: sym, data: ds, error: null };
         } catch (err) {
-          return {
-            symbol: sym,
-            data: null,
-            error: err instanceof Error ? err.message : String(err),
-          };
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[dashboard] Indices fetch failed for ${sym}:`, msg);
+          return { symbol: sym, data: null, error: msg };
         }
       })
     ).then((results) => {
@@ -426,18 +481,24 @@ function IndicesWidget({ config }: { config: Record<string, unknown> }) {
     });
 
     return () => { cancelled = true; };
-  }, [symbols]);
+  }, [symbols, reloadKey]);
 
   const anyLoaded = rows.some((r) => r.data);
   const allErrored = rows.every((r) => r.error);
+  const retry = () => setReloadKey((k) => k + 1);
 
   if (!anyLoaded && !allErrored) {
     return <WidgetShell><Loading /></WidgetShell>;
   }
   if (allErrored) {
+    // Show the first error message as the representative failure.
+    const firstError = rows.find((r) => r.error)?.error || "Unknown error";
     return (
       <WidgetShell>
-        <ErrorMsg msg={`All ${rows.length} fetches failed. Check backend /fetch-data.`} />
+        <ErrorMsg
+          msg={`All ${rows.length} quote fetches failed. ${firstError}`}
+          onRetry={retry}
+        />
       </WidgetShell>
     );
   }
