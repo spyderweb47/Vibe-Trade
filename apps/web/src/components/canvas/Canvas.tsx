@@ -116,8 +116,17 @@ export function Canvas() {
     if (!el) return;
 
     const onWheelNative = (e: WheelEvent) => {
-      // Always preventDefault when cursor is over the canvas. This
-      // stops the page from zooming or scrolling behind us.
+      // Scope gate — if the wheel target is inside any floating
+      // window, the window handles the event (chart scrolls its
+      // time axis, article body scrolls, list scrolls). We do
+      // nothing — no preventDefault, no zoom.
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && targetEl.closest(".react-draggable")) {
+        return;
+      }
+
+      // Empty canvas — zoom at cursor. preventDefault stops browser-
+      // level page zoom (Ctrl+wheel) and page scroll.
       e.preventDefault();
       e.stopPropagation();
 
@@ -125,9 +134,6 @@ export function Canvas() {
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
 
-      // Zoom at cursor — any wheel direction. Trackpad pinch gestures
-      // on macOS also fire wheel events with ctrlKey set, which is
-      // handled naturally here because we zoom regardless of modifier.
       setTransform((prev) => {
         // Normalise deltaY — trackpad wheel emits small values while
         // mouse wheel emits larger steps. Softer zoom factor for
@@ -162,16 +168,22 @@ export function Canvas() {
     };
   }, []);
 
-  // Wheel handling — attached via a native non-passive listener below
-  // so preventDefault reliably stops browser-level page zoom.
+  // Wheel handling — attached via a native non-passive listener below.
   //
-  // Behaviour (Figma-style):
-  //   Wheel (any modifier) → zoom at cursor (scale 0.25×–2.5×)
+  // Scope gate: we ONLY zoom when the wheel target is on the canvas
+  // background. If the cursor is inside a window (chart, news article,
+  // skill-output list), we let the window handle its own wheel:
   //
-  // Wheel no longer pans — panning is on left-click drag over the
-  // canvas background instead. When the wheel lands on scrollable
-  // content inside a window, the browser's native bubbling lets the
-  // window scroll first; only unhandled events reach the canvas.
+  //   Chart          → lightweight-charts scrolls the time axis
+  //   News article   → article body scrolls vertically
+  //   Skill output   → list / table scrolls
+  //   Empty canvas   → zoom at cursor
+  //
+  // Critical: we must NOT preventDefault when the target is a window
+  // descendant, or the browser default scroll + the chart's own
+  // wheel handler both get suppressed. `closest(".react-draggable")`
+  // reliably detects "inside a window" because Rnd wraps every
+  // ChartWindow in that class.
 
   // Pan activation rules:
   //   Left-click on EMPTY canvas (not over a window) → pan
