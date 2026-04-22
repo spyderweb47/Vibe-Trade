@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useStore } from "@/store/useStore";
 import { CanvasEdges } from "./CanvasEdges";
@@ -14,16 +14,21 @@ const ChartWindow = dynamic(
 );
 
 /**
- * Canvas — the freeform workspace that replaces the single-chart slot
- * in the main content area. Hosts N `<ChartWindow>`s that can be
- * dragged, resized, and closed independently.
+ * Canvas — the freeform zoom/pan workspace that hosts N floating
+ * windows (charts, news articles, skill outputs). Windows are nodes
+ * on a graph; wires between them show data-flow provenance.
  *
- * Phase 1: renders every window in `useStore.chartWindows`. The store
- * auto-spawns a window on the first `addDataset` so behaviour matches
- * the pre-refactor app when there's exactly one chart.
+ * Zoom / pan:
+ *   Ctrl + wheel     → zoom at cursor (cursor stays pinned)
+ *   Middle drag      → pan
+ *   Right-click drag → pan (alternative)
+ *   Space + drag     → pan (alternative, designer-tool convention)
+ *   Toolbar buttons  → zoom in/out/fit/reset (bottom-left corner)
  *
- * Phase 2 will add an "Add Chart" button + drag-from-sidebar to spawn
- * additional windows.
+ * The transform is applied to an inner "world" div. All windows +
+ * wires live inside this world and use world coordinates; the
+ * cursor-to-world math is handled here so windows' drag handlers
+ * never have to think about zoom.
  */
 export function Canvas() {
   const windows = useStore((s) => s.chartWindows);
@@ -33,6 +38,13 @@ export function Canvas() {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
+
+  // Zoom/pan state — kept in local state (not Zustand) because it's
+  // per-viewport. Each Canvas instance on the page could have its
+  // own transform (e.g. if we add a mini-map later).
+  const [transform, setTransform] = useState({ x: 0, y: 0, scale: 1 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [spaceDown, setSpaceDown] = useState(false);
 
   // Track container size so windows spawned with zero dimensions can
   // fill the canvas initially, and react-rnd's bounds="parent" has
@@ -50,6 +62,125 @@ export function Canvas() {
     return () => ro.disconnect();
   }, []);
 
+  // Global keyboard hook for space-to-pan. Only register when Canvas
+  // is actually mounted (page navigation unmounts this component).
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !e.repeat) {
+        const t = e.target as HTMLElement | null;
+        // Don't steal space when typing in inputs / textareas
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+        setSpaceDown(true);
+        e.preventDefault();
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpaceDown(false);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, []);
+
+  // Ctrl + wheel → zoom at cursor. Clamp scale between 0.25 and 2.5.
+  const onWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    // Cursor position in container coordinates
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    setTransform((prev) => {
+      const delta = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+      const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * delta));
+      // Keep cursor pinned — world point under cursor stays the same.
+      // Container coord = world * scale + offset. Solve for new offset
+      // to preserve the cursor's world anchor.
+      const worldX = (cx - prev.x) / prev.scale;
+      const worldY = (cy - prev.y) / prev.scale;
+      const nextX = cx - worldX * nextScale;
+      const nextY = cy - worldY * nextScale;
+      return { x: nextX, y: nextY, scale: nextScale };
+    });
+  }, []);
+
+  // Pan: middle-mouse drag, right-mouse drag, or space+drag.
+  const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    // Space-hold: pan with any button. Otherwise: only middle or right.
+    const isMiddle = e.button === 1;
+    const isRight = e.button === 2;
+    if (!spaceDown && !isMiddle && !isRight) return;
+    // Don't pan when pointerdown lands on a window; rnd/windows eat those.
+    if ((e.target as HTMLElement).closest(".chart-window-drag-handle") ||
+        (e.target as HTMLElement).closest(".react-draggable")) return;
+    e.preventDefault();
+    setIsPanning(true);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startT = { ...transform };
+
+    const onMove = (ev: PointerEvent) => {
+      setTransform({
+        x: startT.x + (ev.clientX - startX),
+        y: startT.y + (ev.clientY - startY),
+        scale: startT.scale,
+      });
+    };
+    const onUp = () => {
+      setIsPanning(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }, [spaceDown, transform]);
+
+  // Suppress the context menu when panning with right-click
+  const onContextMenu = useCallback((e: React.MouseEvent) => {
+    if (spaceDown || isPanning) e.preventDefault();
+  }, [spaceDown, isPanning]);
+
+  const zoomBy = useCallback((factor: number) => {
+    setTransform((prev) => {
+      const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * factor));
+      // Zoom around the viewport center
+      const cx = bounds.width / 2;
+      const cy = bounds.height / 2;
+      const worldX = (cx - prev.x) / prev.scale;
+      const worldY = (cy - prev.y) / prev.scale;
+      return { x: cx - worldX * nextScale, y: cy - worldY * nextScale, scale: nextScale };
+    });
+  }, [bounds.width, bounds.height]);
+
+  const resetView = useCallback(() => {
+    setTransform({ x: 0, y: 0, scale: 1 });
+  }, []);
+
+  // Fit all windows into the viewport
+  const fitToContent = useCallback(() => {
+    if (windows.length === 0) return resetView();
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const w of windows) {
+      minX = Math.min(minX, w.x);
+      minY = Math.min(minY, w.y);
+      maxX = Math.max(maxX, w.x + w.width);
+      maxY = Math.max(maxY, w.y + w.height);
+    }
+    const pad = 40;
+    const contentW = maxX - minX + pad * 2;
+    const contentH = maxY - minY + pad * 2;
+    const scaleX = bounds.width / contentW;
+    const scaleY = bounds.height / contentH;
+    const scale = Math.max(0.25, Math.min(1.5, Math.min(scaleX, scaleY)));
+    const x = -minX * scale + pad * scale + (bounds.width - contentW * scale) / 2;
+    const y = -minY * scale + pad * scale + (bounds.height - contentH * scale) / 2;
+    setTransform({ x, y, scale });
+  }, [windows, bounds.width, bounds.height, resetView]);
+
   // One-shot: if there's data loaded but no chart window (e.g. the
   // conversation was hydrated mid-session before windows existed),
   // spawn one so the user sees the chart instead of a blank canvas.
@@ -61,35 +192,122 @@ export function Canvas() {
 
   const hasWindows = windows.length > 0;
 
+  // Pan cursor: grab when space-held, grabbing while panning. Normal
+  // cursor by default so clicks on windows still behave naturally.
+  const cursor = isPanning ? "grabbing" : spaceDown ? "grab" : "default";
+
+  // Background grid size scales with zoom so dots feel consistent.
+  const gridSize = 24 * transform.scale;
+  // Offset the grid background with the transform so dots appear to pan.
+  const gridBgPos = `${transform.x}px ${transform.y}px`;
+
   return (
     <div
       ref={containerRef}
       className="relative h-full w-full overflow-hidden"
       style={{
         background: "var(--bg)",
-        // Subtle dotted grid so the workspace feels like a canvas,
-        // not a blank page.
-        backgroundImage:
-          "radial-gradient(circle, var(--border) 1px, transparent 1px)",
-        backgroundSize: "24px 24px",
+        backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
+        backgroundSize: `${gridSize}px ${gridSize}px`,
+        backgroundPosition: gridBgPos,
+        cursor,
       }}
+      onWheel={onWheel}
+      onPointerDown={onPointerDown}
+      onContextMenu={onContextMenu}
     >
       {!hasWindows && <CanvasEmptyState />}
 
-      {/* Provenance wires — drawn under the windows (SVG has z-index 1,
-          windows use rnd's inline zIndex >= 2 via the store's zTop). */}
-      {hasWindows && <CanvasEdges windows={windows} />}
+      {/* World — holds all windows + wires in canvas coordinates. The
+          transform is applied here; everything inside is zoom-aware. */}
+      <div
+        className="absolute inset-0"
+        style={{
+          transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
+          transformOrigin: "0 0",
+        }}
+      >
+        {hasWindows && <CanvasEdges windows={windows} />}
 
-      {hasWindows &&
-        windows.map((w) => (
-          <ChartWindow
-            key={w.id}
-            window={w}
-            focused={w.id === focusedId}
-            canvasBounds={bounds}
-          />
-        ))}
+        {hasWindows &&
+          windows.map((w) => (
+            <ChartWindow
+              key={w.id}
+              window={w}
+              focused={w.id === focusedId}
+              canvasBounds={bounds}
+              canvasScale={transform.scale}
+            />
+          ))}
+      </div>
+
+      {/* Zoom toolbar — bottom-left corner, screen-space (NOT inside
+          the transformed world) so it stays fixed size. */}
+      {hasWindows && (
+        <ZoomToolbar
+          scale={transform.scale}
+          onZoomIn={() => zoomBy(1.2)}
+          onZoomOut={() => zoomBy(1 / 1.2)}
+          onFit={fitToContent}
+          onReset={resetView}
+        />
+      )}
     </div>
+  );
+}
+
+/* ─── Zoom toolbar ─────────────────────────────────────────────── */
+
+interface ZoomToolbarProps {
+  scale: number;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onFit: () => void;
+  onReset: () => void;
+}
+
+function ZoomToolbar({ scale, onZoomIn, onZoomOut, onFit, onReset }: ZoomToolbarProps) {
+  return (
+    <div
+      className="absolute bottom-2 left-2 z-20 flex items-center gap-0.5 font-mono"
+      style={{
+        background: "var(--surface-2)",
+        border: "1px solid var(--border)",
+        fontSize: "10px",
+      }}
+    >
+      <ZoomBtn onClick={onZoomOut} title="Zoom out (Ctrl + wheel down)">−</ZoomBtn>
+      <button
+        onClick={onReset}
+        className="flex h-6 min-w-[48px] items-center justify-center px-2 font-bold uppercase tabular-nums transition-colors hover:bg-[var(--surface-3)]"
+        style={{ color: "var(--accent)", fontSize: "10px" }}
+        title="Reset zoom (100%)"
+      >
+        {Math.round(scale * 100)}%
+      </button>
+      <ZoomBtn onClick={onZoomIn} title="Zoom in (Ctrl + wheel up)">+</ZoomBtn>
+      <span style={{ width: "1px", height: "16px", background: "var(--border)", margin: "0 4px" }} />
+      <ZoomBtn onClick={onFit} title="Fit all windows">⤢</ZoomBtn>
+      <span
+        className="px-2 uppercase tracking-wider"
+        style={{ color: "var(--text-muted)", fontSize: "8px" }}
+      >
+        Space · Mid · R-click to pan
+      </span>
+    </div>
+  );
+}
+
+function ZoomBtn({ onClick, title, children }: { onClick: () => void; title: string; children: React.ReactNode }) {
+  return (
+    <button
+      onClick={onClick}
+      className="flex h-6 w-6 items-center justify-center font-bold transition-colors hover:bg-[var(--surface-3)]"
+      style={{ color: "var(--text-secondary)", fontSize: "12px" }}
+      title={title}
+    >
+      {children}
+    </button>
   );
 }
 
@@ -114,8 +332,8 @@ function CanvasEmptyState() {
       </div>
       <div className="max-w-[360px] text-[10px] leading-relaxed">
         Ask the AI in the chat to fetch data — a chart window opens here for
-        each fetch. Drag the title bar to move a window, drag any corner to
-        resize, click the × to close. Fetch more tickers to add more charts.
+        each fetch. Drag the title bar to move, resize from any corner,
+        × to close, ⛶ to expand. Ctrl+wheel zooms, space+drag pans.
       </div>
     </div>
   );

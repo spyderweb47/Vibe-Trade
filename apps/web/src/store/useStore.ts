@@ -266,6 +266,8 @@ interface AppState {
     title?: string;
     width?: number;
     height?: number;
+    x?: number;
+    y?: number;
     props?: Record<string, unknown>;
     sources?: string[];
     edgeLabel?: string;
@@ -1058,12 +1060,14 @@ export const useStore = create<AppState>((set, get) => ({
           focusedWindowId: existing.id,
         };
       }
-      // New window — cascade from the last one. Skill windows default
-      // to larger sizes than charts because they're usually data-heavy
-      // (tables, lists, debate threads).
+      // New window — use explicit position from caller (for laying
+      // out multi-tab skill flows), else cascade from the last
+      // window. Skill windows default to larger sizes than charts
+      // because they're usually data-heavy (tables, lists, debate
+      // threads).
       const lastW = state.chartWindows[state.chartWindows.length - 1];
-      const x = lastW ? Math.min(lastW.x + 32, 400) : 40;
-      const y = lastW ? Math.min(lastW.y + 32, 300) : 40;
+      const x = opts.x ?? (lastW ? Math.min(lastW.x + 32, 400) : 40);
+      const y = opts.y ?? (lastW ? Math.min(lastW.y + 32, 300) : 40);
       const newWindow = {
         id: wid,
         kind: "skill" as const,

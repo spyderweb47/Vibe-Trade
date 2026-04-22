@@ -13,6 +13,11 @@ interface Props {
   window: ChartWindowType;
   focused: boolean;
   canvasBounds: { width: number; height: number };
+  /** Current zoom factor of the Canvas world layer. Rnd needs this
+   *  so its drag/resize math compensates for CSS transform scale —
+   *  without it, moving the mouse 100px at 0.5× zoom would set the
+   *  window's x to +200 instead of +100. */
+  canvasScale?: number;
 }
 
 /**
@@ -30,7 +35,7 @@ interface Props {
  *   stay mounted underneath but are hidden via z-index + opacity so
  *   their data stays live. Click the ⛶ icon again to collapse.
  */
-export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
+export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 }: Props) {
   const kind = w.kind ?? "chart";
   const datasets = useStore((s) => s.datasets);
   const datasetChartData = useStore((s) => s.datasetChartData);
@@ -205,7 +210,11 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
       position={{ x: w.x, y: w.y }}
       minWidth={320}
       minHeight={220}
-      bounds="parent"
+      // No bounds="parent" — the parent world is zoomed/panned so
+      // clamping to its edges gives wrong results under non-identity
+      // transforms. Let windows move freely; zoom-to-fit brings them
+      // back into view if they drift off-screen.
+      scale={canvasScale}
       dragHandleClassName="chart-window-drag-handle"
       onDrag={onDrag}
       onDragStop={onDragStop}

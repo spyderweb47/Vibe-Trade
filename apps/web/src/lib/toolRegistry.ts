@@ -88,21 +88,61 @@ const executors: Record<string, ToolExecutor> = {
     if (_sink.setBottomPanelTab) _sink.setBottomPanelTab(tabId);
     else useStore.setState({ pendingBottomPanelTab: tabId } as Record<string, unknown>);
 
-    // Look up the component from the active skill's output_tabs
-    // declaration — skills tag each tab with a component id we can
-    // reuse for the Canvas window. If we can't resolve it, skip the
-    // Canvas spawn silently (bottom-panel path still works).
+    // Spawn Canvas windows for ALL tabs declared by the skill that
+    // owns this tab. For single-tab skills (historic_news, pattern)
+    // that's one window. For multi-tab skills (predict_analysis has
+    // 4 — DAG, Personalities, Debate Thread, Run Stats) we spawn all
+    // four in a flow and wire each one to the focused chart.
+    //
+    // addSkillWindow dedupes by componentId so re-running a skill
+    // just bumps the existing windows' z-index + updates sources —
+    // it never creates a 5th debate window.
     const state = useStore.getState();
     const skills = state.skills;
-    for (const skill of skills) {
-      const tab = (skill.output_tabs || []).find((t) => t.id === tabId);
-      if (tab) {
-        state.addSkillWindow({
-          componentId: tab.component,
-          title: tab.label || tabId,
-        });
-        break;
-      }
+    const owner = skills.find((s) =>
+      (s.output_tabs || []).some((t) => t.id === tabId)
+    );
+    if (!owner) {
+      // Unknown tab — no Canvas window. Bottom panel still switches.
+      return;
+    }
+
+    // Source = currently-focused chart window. Every sibling tab
+    // gets the same source so the flow starts from one node.
+    const focusedChart = state.chartWindows.find(
+      (w) => w.id === state.focusedWindowId && (w.kind ?? "chart") === "chart"
+    );
+    const sources = focusedChart ? [focusedChart.id] : undefined;
+
+    // Lay the sibling tabs out in a horizontal flow next to the
+    // chart so the wires fan out naturally. If the chart doesn't
+    // have a position yet, fall back to cascade defaults (the
+    // addSkillWindow reducer handles that case).
+    const tabs = owner.output_tabs || [];
+    const anchorX = focusedChart ? focusedChart.x + focusedChart.width + 40 : undefined;
+    const anchorY = focusedChart ? focusedChart.y : undefined;
+    const colStep = 680;  // default skill-window width + gap
+    const rowStep = 520;  // default skill-window height + gap
+    const perRow = 2;     // 2 columns, wrap to a new row after
+
+    // Find the position of the clicked tab in the owner's tab list
+    // so we can spawn in declared order — predict_analysis goes
+    // DAG first, then Personalities, etc.
+    for (let i = 0; i < tabs.length; i++) {
+      const tab = tabs[i];
+      const col = i % perRow;
+      const row = Math.floor(i / perRow);
+      state.addSkillWindow({
+        componentId: tab.component,
+        title: tab.label || tab.id,
+        sources,
+        // Only pass x/y when we have an anchor. addSkillWindow will
+        // cascade if undefined, which is what we want for the
+        // first-time spawn with no focused chart.
+        ...(anchorX != null && anchorY != null
+          ? { x: anchorX + col * colStep, y: anchorY + row * rowStep }
+          : {}),
+      } as Parameters<typeof state.addSkillWindow>[0]);
     }
   },
 
