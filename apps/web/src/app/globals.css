@@ -235,6 +235,15 @@ body {
   color: #000000;
 }
 
+/* ─── Live / fetching dot pulse animation ─── */
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [style*="animation: pulse"] { animation: none !important; }
+}
+
 /* ─── react-grid-layout — Bloomberg re-theme ──────────────────────── */
 /* Default rgl placeholder is light-blue with rounded corners. Override
  * to amber outline on black surface, no rounding. */

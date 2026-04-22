@@ -131,8 +131,12 @@ class NewsFeedResponse(BaseModel):
 # ─── Cache ──────────────────────────────────────────────────────────────────
 # Simple module-level TTL cache. Fine for a single-process backend; if
 # this ever needs to scale to multiple workers, move to Redis.
+#
+# TTL = 60s. RSS feeds rarely update faster than that and most
+# publishers block clients that poll harder. The frontend can force
+# a cache bypass with ?nocache=true when the user hits refresh.
 
-_CACHE_TTL_S: float = 300.0    # 5 min
+_CACHE_TTL_S: float = 60.0
 _cache: Dict[str, Tuple[float, NewsFeedResponse]] = {}
 
 

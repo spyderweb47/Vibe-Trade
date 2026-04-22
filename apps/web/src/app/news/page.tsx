@@ -44,7 +44,8 @@ function formatTimeUTC(iso: string): string {
   }
 }
 
-const POLL_INTERVAL_MS = 60_000;
+const POLL_INTERVAL_MS = 30_000;    // how often to re-fetch
+const TICK_INTERVAL_MS = 1_000;      // how often the "age" counter updates
 
 export default function NewsPage() {
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
@@ -58,6 +59,13 @@ export default function NewsPage() {
   const [error, setError] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState<string>("");
   const [cached, setCached] = useState<boolean>(false);
+  // Ticks every second so the "Xs ago" age counter stays fresh
+  // without re-rendering the feed list or triggering a fetch.
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), TICK_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, []);
 
   // Fetch function — shared by initial load, category change, and polling
   const load = useCallback(async (opts: { nocache?: boolean } = {}) => {
@@ -429,7 +437,7 @@ export default function NewsPage() {
         </div>
       </div>
 
-      {/* Status bar */}
+      {/* Status bar — with live age counter (ticks every 1s) */}
       <div
         className="shrink-0 flex items-center gap-3 px-2 h-5 uppercase"
         style={{
@@ -439,8 +447,37 @@ export default function NewsPage() {
           color: "var(--text-tertiary)",
         }}
       >
+        {/* Live connection dot: pulses amber while loading, green when fresh,
+            yellow when stale (>POLL interval), red on error. */}
+        <span className="flex items-center gap-1.5">
+          <span
+            className="h-1.5 w-1.5"
+            style={{
+              background: error
+                ? "var(--down)"
+                : loading
+                  ? "var(--accent)"
+                  : fetchedAt && nowMs - new Date(fetchedAt).getTime() < POLL_INTERVAL_MS * 2
+                    ? "var(--up)"
+                    : "var(--alert)",
+              animation: loading ? "pulse 1s infinite" : undefined,
+            }}
+          />
+          <span>{loading ? "Fetching" : error ? "Error" : "Live"}</span>
+        </span>
+        <span style={{ color: "var(--text-muted)" }}>·</span>
         <span>
-          Last fetch: {fetchedAt ? formatTimeUTC(fetchedAt) + " UTC" : "—"}
+          Updated{" "}
+          {fetchedAt
+            ? ((age) =>
+                age < 60
+                  ? `${age}s ago`
+                  : age < 3600
+                    ? `${Math.floor(age / 60)}m ${age % 60}s ago`
+                    : `${Math.floor(age / 3600)}h ago`)(
+                Math.max(0, Math.floor((nowMs - new Date(fetchedAt).getTime()) / 1000))
+              )
+            : "—"}
         </span>
         <span style={{ color: "var(--text-muted)" }}>·</span>
         <span>{okCount} feeds OK</span>
@@ -451,7 +488,7 @@ export default function NewsPage() {
           </>
         )}
         <span style={{ color: "var(--text-muted)" }}>·</span>
-        <span>Auto-refresh 60s · 5min server cache</span>
+        <span>Auto-poll 30s · Cache 60s</span>
       </div>
     </AppShell>
   );

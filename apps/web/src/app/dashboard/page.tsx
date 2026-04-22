@@ -34,6 +34,10 @@ interface WidgetInstance {
 interface DashboardState {
   widgets: WidgetInstance[];
   editMode: boolean;
+  /** Once a template is picked (incl. blank) we stop showing the picker.
+   * Otherwise picking "Start Blank" would show widgets=[] and the picker
+   * keeps re-rendering because "length === 0" is still true. */
+  hasStarted: boolean;
 }
 
 const STORAGE_KEY = "vibe-trade.dashboard.v1";
@@ -101,7 +105,7 @@ function nextInstanceId(): string {
 }
 
 export default function DashboardPage() {
-  const [state, setState] = useState<DashboardState>({ widgets: [], editMode: false });
+  const [state, setState] = useState<DashboardState>({ widgets: [], editMode: false, hasStarted: false });
   const [hydrated, setHydrated] = useState(false);
   const [showGallery, setShowGallery] = useState(false);
   const [gridWidth, setGridWidth] = useState(1200);
@@ -133,7 +137,7 @@ export default function DashboardPage() {
 
   const applyTemplate = useCallback((templateId: string) => {
     if (templateId === "__blank__") {
-      setState({ widgets: [], editMode: true });
+      setState({ widgets: [], editMode: true, hasStarted: true });
       return;
     }
     const tpl = TEMPLATES.find((t) => t.id === templateId);
@@ -150,7 +154,7 @@ export default function DashboardPage() {
         config: w.config ?? {},
       };
     });
-    setState({ widgets, editMode: false });
+    setState({ widgets, editMode: false, hasStarted: true });
   }, []);
 
   const onLayoutChange = useCallback((layout: Layout[]) => {
@@ -176,7 +180,7 @@ export default function DashboardPage() {
         h: def.defaultSize.h,
         config: {},
       };
-      return { ...s, widgets: [...s.widgets, instance] };
+      return { ...s, widgets: [...s.widgets, instance], hasStarted: true };
     });
     setShowGallery(false);
   }, []);
@@ -186,8 +190,8 @@ export default function DashboardPage() {
   }, []);
 
   const resetDashboard = useCallback(() => {
-    if (!confirm("Reset dashboard? This will clear all widgets.")) return;
-    setState({ widgets: [], editMode: false });
+    if (!confirm("Reset dashboard? This will clear all widgets and return to template picker.")) return;
+    setState({ widgets: [], editMode: false, hasStarted: false });
   }, []);
 
   const toggleEditMode = useCallback(() => {
@@ -261,14 +265,16 @@ export default function DashboardPage() {
         )}
       </div>
 
-      {/* Main area: empty -> template picker, else -> grid */}
+      {/* Main area: hasn't-started -> picker, started+empty -> add-widget CTA, else -> grid */}
       <div className="flex-1 overflow-auto">
         {!hydrated ? (
           <div className="flex h-full items-center justify-center uppercase" style={{ color: "var(--text-muted)", fontSize: "10px" }}>
             Loading dashboard…
           </div>
-        ) : state.widgets.length === 0 ? (
+        ) : !state.hasStarted ? (
           <TemplatePicker onPick={applyTemplate} />
+        ) : state.widgets.length === 0 ? (
+          <BlankDashboardPrompt onAdd={() => setShowGallery(true)} onReset={resetDashboard} />
         ) : (
           <GridLayout
             className="layout"
@@ -349,6 +355,10 @@ function WidgetFrame({
   onRemove: () => void;
   children: React.ReactNode;
 }) {
+  // The × button sits INSIDE .widget-drag-handle so clicking it used to
+  // start a drag instead of firing onClick. Stop mousedown/pointerdown
+  // propagation on the button so rgl's drag handler ignores it.
+  const stopDrag = (e: React.SyntheticEvent) => e.stopPropagation();
   return (
     <div
       className="flex h-full w-full flex-col overflow-hidden"
@@ -369,10 +379,14 @@ function WidgetFrame({
         <div className="flex-1" />
         {editMode && (
           <button
-            onClick={onRemove}
-            className="cursor-pointer transition-colors hover:text-[var(--down)]"
-            style={{ color: "var(--text-tertiary)", fontSize: "13px", lineHeight: 1 }}
+            onClick={(e) => { e.stopPropagation(); onRemove(); }}
+            onMouseDown={stopDrag}
+            onPointerDown={stopDrag}
+            onTouchStart={stopDrag}
+            className="flex h-4 w-4 items-center justify-center transition-colors hover:bg-[var(--down)] hover:text-white"
+            style={{ color: "var(--text-tertiary)", fontSize: "14px", lineHeight: 1, cursor: "pointer" }}
             title="Remove widget"
+            aria-label={`Remove ${def.name} widget`}
           >
             ×
           </button>
@@ -397,6 +411,51 @@ function UnknownWidget({ type, onRemove, editMode }: { type: string; onRemove: (
       </div>
       <div className="flex flex-1 items-center justify-center p-2 text-center uppercase" style={{ color: "var(--text-tertiary)", fontSize: "9px" }}>
         Widget type <code>{type}</code> not in catalog
+      </div>
+    </div>
+  );
+}
+
+/* ─── Blank dashboard prompt — shown after "Start Blank" picked ─────── */
+
+function BlankDashboardPrompt({ onAdd, onReset }: { onAdd: () => void; onReset: () => void }) {
+  return (
+    <div className="flex h-full items-center justify-center px-8">
+      <div className="flex flex-col items-center gap-3 text-center">
+        <div
+          className="font-bold uppercase tracking-wider"
+          style={{ color: "var(--accent)", fontSize: "14px" }}
+        >
+          Blank Dashboard
+        </div>
+        <p style={{ color: "var(--text-tertiary)", fontSize: "11px", maxWidth: 320 }}>
+          Click <strong>+ Add Widget</strong> in the command bar above to drop in your first panel,
+          or pick a template to start from a preset layout.
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={onAdd}
+            className="flex items-center gap-1 px-3 py-1.5 font-bold uppercase transition-colors"
+            style={{
+              background: "var(--accent)",
+              color: "#000000",
+              fontSize: "11px",
+            }}
+          >
+            + Add Widget
+          </button>
+          <button
+            onClick={onReset}
+            className="flex items-center gap-1 px-3 py-1.5 font-bold uppercase transition-colors hover:bg-[var(--surface-2)]"
+            style={{
+              color: "var(--text-tertiary)",
+              border: "1px solid var(--border)",
+              fontSize: "11px",
+            }}
+          >
+            Pick Template
+          </button>
+        </div>
       </div>
     </div>
   );
