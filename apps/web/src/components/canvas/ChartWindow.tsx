@@ -6,6 +6,7 @@ import { useStore } from "@/store/useStore";
 import { Chart } from "@/components/Chart";
 import { NewsArticleWindow } from "./NewsArticleWindow";
 import { SKILL_OUTPUT_COMPONENTS } from "@/components/BottomPanel";
+import { setLiveCanvasPos, clearLiveCanvasPos } from "./liveCanvasPositions";
 import type { ChartWindow as ChartWindowType } from "@/types";
 
 interface Props {
@@ -56,11 +57,54 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
     [datasetChartData, w.datasetId],
   );
 
+  // Drag + resize handlers split in two phases:
+  //   - onDrag / onResize fire many times per second. They publish
+  //     into the lightweight `liveCanvasPositions` pub/sub so the
+  //     SVG wire overlay tracks the cursor live. Zustand is NOT
+  //     touched here — otherwise every ChartWindow in the app would
+  //     re-render on every frame and drag would stutter.
+  //   - onDragStop / onResizeStop commit once to Zustand and clear
+  //     the live entry so the overlay falls back to the committed
+  //     position.
+
+  const onDrag = useCallback(
+    (_e: unknown, d: { x: number; y: number }) => {
+      // Width/height don't change during drag — reuse the committed
+      // values so the overlay draws from the right anchor.
+      setLiveCanvasPos(w.id, {
+        x: d.x,
+        y: d.y,
+        width: w.width,
+        height: w.height,
+      });
+    },
+    [w.id, w.width, w.height],
+  );
+
   const onDragStop = useCallback(
     (_e: unknown, d: { x: number; y: number }) => {
       updateChartWindow(w.id, { x: d.x, y: d.y });
+      clearLiveCanvasPos(w.id);
     },
     [updateChartWindow, w.id],
+  );
+
+  const onResize = useCallback(
+    (
+      _e: unknown,
+      _dir: unknown,
+      ref: HTMLElement,
+      _delta: unknown,
+      position: { x: number; y: number },
+    ) => {
+      setLiveCanvasPos(w.id, {
+        x: position.x,
+        y: position.y,
+        width: ref.offsetWidth,
+        height: ref.offsetHeight,
+      });
+    },
+    [w.id],
   );
 
   const onResizeStop = useCallback(
@@ -77,6 +121,7 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
         x: position.x,
         y: position.y,
       });
+      clearLiveCanvasPos(w.id);
       globalThis.dispatchEvent(new Event("resize"));
     },
     [updateChartWindow, w.id],
@@ -162,7 +207,9 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
       minHeight={220}
       bounds="parent"
       dragHandleClassName="chart-window-drag-handle"
+      onDrag={onDrag}
       onDragStop={onDragStop}
+      onResize={onResize}
       onResizeStop={onResizeStop}
       onMouseDown={onFocus}
       style={{ zIndex: w.zIndex }}

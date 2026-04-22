@@ -1,7 +1,12 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { useStore } from "@/store/useStore";
+import {
+  getLiveCanvasPos,
+  getLiveCanvasVersion,
+  subscribeLiveCanvasPositions,
+} from "./liveCanvasPositions";
 import type { ChartWindow } from "@/types";
 
 /**
@@ -43,45 +48,60 @@ interface EdgeRender {
 export function CanvasEdges({ windows }: Props) {
   const expandedWindowId = useStore((s) => s.expandedWindowId);
 
+  // Subscribe to the live drag/resize pub/sub. Returns a version
+  // number that bumps on every position change — the value isn't
+  // used directly; its purpose is to force a re-render of just
+  // THIS component (not every ChartWindow) whenever positions move.
+  useSyncExternalStore(
+    subscribeLiveCanvasPositions,
+    getLiveCanvasVersion,
+    () => 0,  // server snapshot — doesn't matter, canvas is client-only
+  );
+
   // Hide edges when a window is expanded — fullscreen overlay covers
   // the grid, and edges from hidden windows would clip awkwardly.
   if (expandedWindowId) return null;
 
-  // Resolve position for each window — fall back to (x,y) if width/
-  // height aren't set yet. The anchor points are the mid-right of
-  // source and mid-left of target so the curve flows naturally.
   const byId = useMemo(() => {
     const m = new Map<string, ChartWindow>();
     for (const w of windows) m.set(w.id, w);
     return m;
   }, [windows]);
 
-  const edges: EdgeRender[] = useMemo(() => {
-    const out: EdgeRender[] = [];
-    for (const target of windows) {
-      if (!target.sources || target.sources.length === 0) continue;
-      for (const srcId of target.sources) {
-        const src = byId.get(srcId);
-        if (!src) continue;
-        // Skip edges to/from the expanded window (defensive — already
-        // short-circuited above, but belt-and-suspenders).
-        if (expandedWindowId === src.id || expandedWindowId === target.id) continue;
+  // Helper: prefer live drag/resize position if present, else fall
+  // back to the committed position in the store.
+  const effective = (w: ChartWindow) => {
+    const live = getLiveCanvasPos(w.id);
+    return live ?? { x: w.x, y: w.y, width: w.width, height: w.height };
+  };
 
-        // Source: mid-right edge
-        const fromX = src.x + src.width;
-        const fromY = src.y + src.height / 2;
-        // Target: mid-left edge
-        const toX = target.x;
-        const toY = target.y + target.height / 2;
-        out.push({
-          id: `${srcId}->${target.id}`,
-          fromX, fromY, toX, toY,
-          label: target.edgeLabel,
-        });
-      }
+  // Edges are derived on every render (including live-drag re-renders)
+  // so useMemo wouldn't help — the dependency would change every frame.
+  // At O(edges) per frame this is cheap enough.
+  const edges: EdgeRender[] = [];
+  for (const target of windows) {
+    if (!target.sources || target.sources.length === 0) continue;
+    for (const srcId of target.sources) {
+      const src = byId.get(srcId);
+      if (!src) continue;
+      if (expandedWindowId === src.id || expandedWindowId === target.id) continue;
+
+      const sp = effective(src);
+      const tp = effective(target);
+
+      // Source: mid-right edge
+      const fromX = sp.x + sp.width;
+      const fromY = sp.y + sp.height / 2;
+      // Target: mid-left edge
+      const toX = tp.x;
+      const toY = tp.y + tp.height / 2;
+      edges.push({
+        id: `${srcId}->${target.id}`,
+        fromX, fromY, toX, toY,
+        label: target.edgeLabel,
+      });
     }
-    return out;
-  }, [windows, byId, expandedWindowId]);
+  }
 
   if (edges.length === 0) return null;
 
