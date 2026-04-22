@@ -234,3 +234,31 @@ body {
   background: var(--accent);
   color: #000000;
 }
+
+/* ─── react-grid-layout — Bloomberg re-theme ──────────────────────── */
+/* Default rgl placeholder is light-blue with rounded corners. Override
+ * to amber outline on black surface, no rounding. */
+.react-grid-item.react-grid-placeholder {
+  background: var(--accent) !important;
+  opacity: 0.2 !important;
+  border: 1px dashed var(--accent) !important;
+  border-radius: 0 !important;
+}
+/* Resize handle — the little SE corner arrow */
+.react-grid-item > .react-resizable-handle {
+  background-image: none !important;
+}
+.react-grid-item > .react-resizable-handle::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 0;
+  height: 0;
+  border-right: 5px solid var(--accent);
+  border-top: 5px solid transparent;
+}
+.react-grid-item.react-grid-item.cssTransforms {
+  transition-property: transform;
+  transition-duration: 150ms;
+}
