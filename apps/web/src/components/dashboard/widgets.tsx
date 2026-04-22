@@ -17,6 +17,7 @@
 import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useStore } from "@/store/useStore";
 import { fetchNews, fetchMarketData, type NewsItem, type FetchedDataset } from "@/lib/api";
+import { isCryptoSymbol, subscribeLive, tickToDataset } from "@/lib/cryptoStream";
 
 /* ─── Types ─────────────────────────────────────────────────────────── */
 
@@ -123,8 +124,12 @@ function EmptyMsg({ msg }: { msg: string }) {
 //     subscriber for a symbol kicks off the poll loop; last unsubscriber
 //     tears it down.
 
-const QUOTE_POLL_INTERVAL_MS = 15_000;   // 15s — frequent but gentle
-const QUOTE_STALE_MS = 60_000;            // older than 1 min counts as stale
+// Polling interval for non-crypto (stocks/indices/commodities). yfinance
+// is the data source so we can't hammer — 5s gives a snappy feel while
+// staying under the unofficial rate limit. Crypto uses Binance WS instead
+// (true realtime, no polling).
+const QUOTE_POLL_INTERVAL_MS = 5_000;
+const QUOTE_STALE_MS = 30_000;           // older than 30s counts as stale
 
 interface QuoteSnapshot {
   loading: boolean;
@@ -211,13 +216,36 @@ function useQuote(symbol: string | null | undefined): QuoteState {
     return cached ?? { loading: true, error: null, data: null, fetchedAt: 0 };
   });
 
+  // Route decision is stable for a given symbol, so computing once is fine.
+  const useCryptoWS = !!symbol && isCryptoSymbol(symbol);
+
   useEffect(() => {
     if (!symbol) {
       setSnap({ loading: false, error: null, data: null, fetchedAt: 0 });
       return;
     }
 
-    // Subscribe
+    // ─── Crypto path — Binance WebSocket ──────────────────────────
+    if (useCryptoWS) {
+      setSnap((prev) => prev.data ? prev : { loading: true, error: null, data: null, fetchedAt: 0 });
+      const unsub = subscribeLive(symbol, (tick) => {
+        const ds = tickToDataset(tick);
+        const nextSnap: QuoteSnapshot = {
+          loading: false,
+          error: null,
+          data: ds,
+          fetchedAt: tick.fetchedAt,
+        };
+        // Keep cache + listeners map in sync so the rest of the
+        // infrastructure (dedup, debug, warm cache) still works
+        // uniformly across WS + polling paths.
+        _quoteCache.set(symbol, nextSnap);
+        setSnap(nextSnap);
+      });
+      return unsub;
+    }
+
+    // ─── Stock / index path — HTTP polling ────────────────────────
     let subs = _quoteListeners.get(symbol);
     if (!subs) {
       subs = new Set();
@@ -225,18 +253,15 @@ function useQuote(symbol: string | null | undefined): QuoteState {
     }
     subs.add(setSnap);
 
-    // Sync from cache if present
     const cached = _quoteCache.get(symbol);
     if (cached) setSnap(cached);
     else setSnap({ loading: true, error: null, data: null, fetchedAt: 0 });
 
-    // Kick off an immediate fetch if cache is missing or stale
     const now = Date.now();
     if (!cached || now - cached.fetchedAt > QUOTE_STALE_MS) {
       _doFetch(symbol);
     }
 
-    // Start polling (idempotent)
     _ensurePoller(symbol);
 
     return () => {
@@ -245,13 +270,11 @@ function useQuote(symbol: string | null | undefined): QuoteState {
         set.delete(setSnap);
         if (set.size === 0) {
           _quoteListeners.delete(symbol);
-          // Last listener gone — stop the poll loop to save work.
-          // Keep the cached snapshot around for fast remount.
           _teardownPoller(symbol);
         }
       }
     };
-  }, [symbol]);
+  }, [symbol, useCryptoWS]);
 
   const refetch = useCallback(() => {
     if (symbol) _doFetch(symbol);
