@@ -1,7 +1,9 @@
 "use client";
 
 import { useState, useMemo, useEffect, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
+import { useStore } from "@/store/useStore";
 import { fetchNews, type NewsItem, type NewsFeedStatus } from "@/lib/api";
 
 /**
@@ -48,9 +50,36 @@ const POLL_INTERVAL_MS = 30_000;    // how often to re-fetch
 const TICK_INTERVAL_MS = 1_000;      // how often the "age" counter updates
 
 export default function NewsPage() {
+  const router = useRouter();
+  const addNewsWindow = useStore((s) => s.addNewsWindow);
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
   const [sourceFilter, setSourceFilter] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string>("");
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const [pinnedFlash, setPinnedFlash] = useState(false);
+
+  const handlePinToCanvas = useCallback((item: NewsItem) => {
+    addNewsWindow({
+      id: item.id,
+      source: item.source,
+      source_feed_url: item.source_feed_url,
+      category: item.category,
+      headline: item.headline,
+      summary: item.summary,
+      url: item.url,
+      published_at: item.published_at,
+      published_unix: item.published_unix,
+      tickers: item.tickers,
+    });
+    setPinnedId(item.id);
+    setPinnedFlash(true);
+    // Brief success flash, then offer nav
+    setTimeout(() => setPinnedFlash(false), 800);
+  }, [addNewsWindow]);
+
+  const handleViewOnCanvas = useCallback(() => {
+    router.push("/");
+  }, [router]);
 
   const [items, setItems] = useState<NewsItem[]>([]);
   const [statuses, setStatuses] = useState<NewsFeedStatus[]>([]);
@@ -403,23 +432,78 @@ export default function NewsPage() {
                 </p>
               )}
 
-              <a
-                href={selected.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-4 inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors"
-                style={{
-                  background: "var(--accent)",
-                  color: "#000000",
-                  fontSize: "10px",
-                  fontFamily: "var(--font-mono)",
-                }}
-              >
-                Read original
-                <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                </svg>
-              </a>
+              <div className="mt-4 flex items-center gap-2 flex-wrap">
+                <a
+                  href={selected.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors"
+                  style={{
+                    background: "var(--accent)",
+                    color: "#000000",
+                    fontSize: "10px",
+                    fontFamily: "var(--font-mono)",
+                  }}
+                >
+                  Read original
+                  <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                  </svg>
+                </a>
+
+                {/* Pin to Canvas — spawns a floating news window on the
+                    Canvas page. If already pinned, shows a "View on
+                    Canvas" nav button instead. */}
+                {pinnedId === selected.id && !pinnedFlash ? (
+                  <button
+                    onClick={handleViewOnCanvas}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors hover:bg-[var(--surface-2)]"
+                    style={{
+                      background: "transparent",
+                      color: "var(--accent)",
+                      fontSize: "10px",
+                      fontFamily: "var(--font-mono)",
+                      border: "1px solid var(--accent)",
+                    }}
+                  >
+                    <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path d="M3 3h18v18H3z" />
+                      <path d="M3 15l5-5 4 4 8-8" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    View on Canvas
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handlePinToCanvas(selected)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors hover:bg-[var(--surface-2)]"
+                    style={{
+                      background: pinnedFlash && pinnedId === selected.id ? "var(--up)" : "transparent",
+                      color: pinnedFlash && pinnedId === selected.id ? "#000000" : "var(--text-secondary)",
+                      fontSize: "10px",
+                      fontFamily: "var(--font-mono)",
+                      border: `1px solid ${pinnedFlash && pinnedId === selected.id ? "var(--up)" : "var(--border)"}`,
+                      transition: "all 0.15s",
+                    }}
+                    title="Open this article as a floating window on the Canvas"
+                  >
+                    {pinnedFlash && pinnedId === selected.id ? (
+                      <>
+                        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                        Pinned
+                      </>
+                    ) : (
+                      <>
+                        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                          <path d="M8 4l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" />
+                        </svg>
+                        Pin to Canvas
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
 
               {/* Show originating feed for transparency */}
               <div className="mt-4" style={{ fontSize: "9px", color: "var(--text-muted)" }}>

@@ -4,6 +4,7 @@ import { useMemo, useCallback } from "react";
 import { Rnd } from "react-rnd";
 import { useStore } from "@/store/useStore";
 import { Chart } from "@/components/Chart";
+import { NewsArticleWindow } from "./NewsArticleWindow";
 import type { ChartWindow as ChartWindowType } from "@/types";
 
 interface Props {
@@ -13,27 +14,24 @@ interface Props {
 }
 
 /**
- * One floating chart window on the Canvas. Draggable by its title bar,
- * resizable from any corner or edge, and closeable via the X button in
- * the top-right corner. Clicking anywhere on the window focuses it
- * (which in turn syncs `activeDataset` for legacy skill compatibility).
+ * Generic floating window on the Canvas.
  *
- * Rendering:
- *   - If the window has a valid `datasetId` that's loaded, we render a
- *     full `<Chart>` inside it — each window gets its own lightweight-
- *     charts instance, so N windows can show N different tickers in
- *     parallel.
- *   - If `datasetId` is null or the data isn't loaded, we show an empty-
- *     state placeholder with a hint to load data via chat.
+ * Despite the legacy name, this component renders any kind of Canvas
+ * window — chart, news article, or future skill output. Kind-specific
+ * bodies live in sibling files (NewsArticleWindow, etc.); this file
+ * owns the shared chrome: drag, resize, close, expand, focus.
+ *
+ * Expand mode:
+ *   Setting the store's `expandedWindowId` to this window's id renders
+ *   it at Canvas-fill size (absolute-positioned over the dot grid,
+ *   excluding the sidebars and any chrome above/below). Other windows
+ *   stay mounted underneath but are hidden via z-index + opacity so
+ *   their data stays live. Click the ⛶ icon again to collapse.
  */
 export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
+  const kind = w.kind ?? "chart";
   const datasets = useStore((s) => s.datasets);
   const datasetChartData = useStore((s) => s.datasetChartData);
-  // Per-dataset pattern matches — each chart window displays ONLY the
-  // matches detected against its own dataset, even when pattern
-  // detection ran across multiple charts at once. Falls back to the
-  // legacy global patternMatches when the per-dataset map is empty
-  // (single-chart mode, or running against only this chart).
   const patternMatchesByDataset = useStore((s) => s.patternMatchesByDataset);
   const globalPatternMatches = useStore((s) => s.patternMatches);
   const patternMatches = w.datasetId && patternMatchesByDataset[w.datasetId]
@@ -43,6 +41,10 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
   const focusChartWindow = useStore((s) => s.focusChartWindow);
   const removeChartWindow = useStore((s) => s.removeChartWindow);
   const updateChartWindow = useStore((s) => s.updateChartWindow);
+  const expandedWindowId = useStore((s) => s.expandedWindowId);
+  const setExpandedWindowId = useStore((s) => s.setExpandedWindowId);
+
+  const isExpanded = expandedWindowId === w.id;
 
   const ds = useMemo(
     () => (w.datasetId ? datasets.find((d) => d.id === w.datasetId) : undefined),
@@ -53,9 +55,6 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
     [datasetChartData, w.datasetId],
   );
 
-  // Drag + resize handlers — persist position/size to the store so
-  // layouts survive focus changes, re-renders, and conversation
-  // snapshotting.
   const onDragStop = useCallback(
     (_e: unknown, d: { x: number; y: number }) => {
       updateChartWindow(w.id, { x: d.x, y: d.y });
@@ -77,8 +76,6 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
         x: position.x,
         y: position.y,
       });
-      // lightweight-charts needs a resize event to recompute its
-      // internal canvas dimensions after the container resizes.
       globalThis.dispatchEvent(new Event("resize"));
     },
     [updateChartWindow, w.id],
@@ -91,24 +88,77 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
   const onClose = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      // Closing an expanded window also collapses
+      if (isExpanded) setExpandedWindowId(null);
       removeChartWindow(w.id);
     },
-    [removeChartWindow, w.id],
+    [removeChartWindow, w.id, isExpanded, setExpandedWindowId],
   );
 
-  // If the window has no size yet (first spawn before Canvas measured
-  // itself), fill ~80% of the canvas.
+  const onToggleExpand = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      setExpandedWindowId(isExpanded ? null : w.id);
+      // lightweight-charts / rgl content needs a resize event after
+      // the container size changes. Fire on next tick.
+      requestAnimationFrame(() => globalThis.dispatchEvent(new Event("resize")));
+    },
+    [isExpanded, setExpandedWindowId, w.id],
+  );
+
   const effectiveWidth = w.width > 0 ? w.width : Math.max(600, canvasBounds.width * 0.8);
   const effectiveHeight = w.height > 0 ? w.height : Math.max(400, canvasBounds.height * 0.7);
 
-  const title = w.title || ds?.metadata?.symbol || ds?.name || "Empty chart";
+  const title = w.title
+    || (kind === "news" ? w.newsItem?.source ? `${w.newsItem.source} · ${w.newsItem.headline.slice(0, 60)}` : "News" : undefined)
+    || ds?.metadata?.symbol
+    || ds?.name
+    || (kind === "chart" ? "Empty chart" : "Window");
 
+  // ─── EXPANDED MODE ────────────────────────────────────────────────
+  // Fill the Canvas area with fixed absolute positioning, drop the rnd
+  // wrapper entirely so the window can't be dragged or resized while
+  // expanded. Backdrop dims other windows underneath.
+  if (isExpanded) {
+    return (
+      <>
+        {/* Dim backdrop — clicking collapses back to windowed mode */}
+        <div
+          onClick={() => setExpandedWindowId(null)}
+          className="absolute inset-0 z-[90]"
+          style={{ background: "rgba(0,0,0,0.6)" }}
+        />
+        <div
+          className="absolute inset-2 z-[91] flex flex-col overflow-hidden"
+          style={{
+            background: "var(--surface)",
+            border: "1px solid var(--accent)",
+            boxShadow: "0 12px 40px rgba(0, 0, 0, 0.5)",
+          }}
+        >
+          <WindowTitleBar
+            title={title}
+            focused
+            expanded
+            onClose={onClose}
+            onToggleExpand={onToggleExpand}
+            subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
+          />
+          <div className="flex-1 min-h-0 relative overflow-hidden">
+            <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  // ─── WINDOWED MODE ────────────────────────────────────────────────
   return (
     <Rnd
       size={{ width: effectiveWidth, height: effectiveHeight }}
       position={{ x: w.x, y: w.y }}
-      minWidth={360}
-      minHeight={240}
+      minWidth={320}
+      minHeight={220}
       bounds="parent"
       dragHandleClassName="chart-window-drag-handle"
       onDragStop={onDragStop}
@@ -123,95 +173,160 @@ export function ChartWindow({ window: w, focused, canvasBounds }: Props) {
       <div
         className="flex h-full w-full flex-col overflow-hidden"
         style={{
-          // Square corners (removed `rounded-lg`)
           background: "var(--surface)",
-          // Uniform border regardless of focus — the orange-accent
-          // highlight was removed per user request. Focused windows
-          // are still indicated via a slightly stronger box-shadow
-          // (depth-based, not hue-based).
           border: "1px solid var(--border)",
           boxShadow: focused
             ? "0 6px 18px rgba(0, 0, 0, 0.30)"
             : "0 2px 8px rgba(0, 0, 0, 0.15)",
         }}
       >
-        {/* Title bar — drag handle. Compact: py-0.5 instead of py-1.5,
-            text reduced one step (9px), dot reduced to 1.5×1.5px. */}
-        <div
-          className="chart-window-drag-handle flex items-center gap-1.5 px-2 py-0.5 shrink-0 select-none cursor-move"
-          style={{
-            background: "var(--surface-2)",
-            borderBottom: "1px solid var(--border)",
-          }}
-        >
-          <div
-            className="h-1.5 w-1.5 rounded-full shrink-0"
-            style={{
-              background: focused ? "var(--text-secondary)" : "var(--text-muted)",
-            }}
-          />
-          <span
-            className="text-[10px] font-bold uppercase tracking-wider"
-            style={{ color: "var(--text-primary)" }}
-          >
-            {title}
-          </span>
-          {ds?.metadata?.chartTimeframe && (
-            <span
-              className="text-[8px] uppercase"
-              style={{ color: "var(--text-muted)" }}
-            >
-              {ds.metadata.chartTimeframe}
-            </span>
-          )}
-          {data.length > 0 && (
-            <span className="text-[8px]" style={{ color: "var(--text-muted)" }}>
-              {data.length} bars
-            </span>
-          )}
-          <button
-            onClick={onClose}
-            className="ml-auto flex h-4 w-4 items-center justify-center transition-colors"
-            style={{
-              color: "var(--text-muted)",
-            }}
-            title="Close chart"
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = "rgba(239, 68, 68, 0.18)";
-              e.currentTarget.style.color = "#ef4444";
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = "transparent";
-              e.currentTarget.style.color = "var(--text-muted)";
-            }}
-          >
-            <svg
-              className="h-2.5 w-2.5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={2.5}
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-
-        {/* Chart body */}
-        <div className="flex-1 min-h-0 relative">
-          {w.datasetId && data.length > 0 ? (
-            <Chart
-              data={data}
-              patternMatches={appMode === "playground" ? [] : patternMatches}
-              datasetId={w.datasetId}
-            />
-          ) : (
-            <EmptyChartState hasDatasetId={!!w.datasetId} />
-          )}
+        <WindowTitleBar
+          title={title}
+          focused={focused}
+          expanded={false}
+          onClose={onClose}
+          onToggleExpand={onToggleExpand}
+          subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
+        />
+        <div className="flex-1 min-h-0 relative overflow-hidden">
+          <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
         </div>
       </div>
     </Rnd>
   );
+}
+
+/* ─── Title bar (shared between windowed + expanded) ──────────────── */
+
+function WindowTitleBar({
+  title,
+  focused,
+  expanded,
+  subtitle,
+  onClose,
+  onToggleExpand,
+}: {
+  title: string;
+  focused: boolean;
+  expanded: boolean;
+  subtitle?: string;
+  onClose: (e: React.MouseEvent) => void;
+  onToggleExpand: (e: React.MouseEvent) => void;
+}) {
+  return (
+    <div
+      className={`chart-window-drag-handle flex items-center gap-1.5 px-2 py-0.5 shrink-0 select-none ${expanded ? "" : "cursor-move"}`}
+      style={{
+        background: "var(--surface-2)",
+        borderBottom: "1px solid var(--border)",
+      }}
+    >
+      <div
+        className="h-1.5 w-1.5 rounded-full shrink-0"
+        style={{
+          background: focused ? "var(--accent)" : "var(--text-muted)",
+        }}
+      />
+      <span
+        className="text-[10px] font-bold uppercase tracking-wider truncate"
+        style={{ color: "var(--text-primary)" }}
+      >
+        {title}
+      </span>
+      {subtitle && (
+        <span className="text-[8px] uppercase truncate" style={{ color: "var(--text-muted)" }}>
+          {subtitle}
+        </span>
+      )}
+
+      <div className="ml-auto flex items-center gap-0.5">
+        {/* Expand / collapse */}
+        <button
+          onClick={onToggleExpand}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="flex h-4 w-4 items-center justify-center transition-colors"
+          style={{ color: expanded ? "var(--accent)" : "var(--text-muted)" }}
+          title={expanded ? "Collapse" : "Expand to fullscreen"}
+          onMouseEnter={(e) => { e.currentTarget.style.background = "var(--surface-3)"; }}
+          onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+        >
+          {expanded ? (
+            // Collapse icon: inward arrows
+            <svg className="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M9 9h6m0 0v6m0-6L4 20M15 9L4 20M15 15h-6m0 0V9m0 6L20 4M9 15L20 4" />
+            </svg>
+          ) : (
+            // Expand icon: outward arrows
+            <svg className="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M4 4h6m-6 0v6m0-6l8 8m6 6h-6m6 0v-6m0 6l-8-8" />
+            </svg>
+          )}
+        </button>
+        {/* Close */}
+        <button
+          onClick={onClose}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="flex h-4 w-4 items-center justify-center transition-colors"
+          style={{ color: "var(--text-muted)" }}
+          title="Close"
+          onMouseEnter={(e) => {
+            e.currentTarget.style.background = "rgba(239, 68, 68, 0.18)";
+            e.currentTarget.style.color = "#ef4444";
+          }}
+          onMouseLeave={(e) => {
+            e.currentTarget.style.background = "transparent";
+            e.currentTarget.style.color = "var(--text-muted)";
+          }}
+        >
+          <svg className="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Body router (chart / news / skill) ──────────────────────────── */
+
+type Dataset = { id: string; name: string; metadata: Record<string, unknown> };
+interface WindowBodyProps {
+  kind: "chart" | "news" | "skill";
+  w: ChartWindowType;
+  data: { time: string | number; open: number; high: number; low: number; close: number; volume?: number }[];
+  patternMatches: Parameters<typeof Chart>[0]["patternMatches"];
+  appMode: string;
+}
+
+function WindowBody({ kind, w, data, patternMatches, appMode }: WindowBodyProps) {
+  if (kind === "news") {
+    return w.newsItem ? <NewsArticleWindow item={w.newsItem} /> : <EmptyNewsState />;
+  }
+  if (kind === "skill") {
+    return <SkillContentPlaceholder />;
+  }
+  // Default: chart
+  if (w.datasetId && data.length > 0) {
+    return (
+      <Chart
+        data={data}
+        patternMatches={appMode === "playground" ? [] : patternMatches}
+        datasetId={w.datasetId}
+      />
+    );
+  }
+  return <EmptyChartState hasDatasetId={!!w.datasetId} />;
+}
+
+function subtitleForChart(
+  ds: Dataset | undefined,
+  data: { time: string | number; open: number; high: number; low: number; close: number; volume?: number }[],
+): string | undefined {
+  const parts: string[] = [];
+  const tf = ds?.metadata?.chartTimeframe;
+  if (typeof tf === "string") parts.push(tf);
+  if (data.length > 0) parts.push(`${data.length} bars`);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 function EmptyChartState({ hasDatasetId }: { hasDatasetId: boolean }) {
@@ -238,6 +353,28 @@ function EmptyChartState({ hasDatasetId }: { hasDatasetId: boolean }) {
           ? "The dataset assigned to this chart isn't available in the current session."
           : "Ask the AI to fetch data, for example: \"load AAPL 1d last 2 years\". The data will appear here."}
       </div>
+    </div>
+  );
+}
+
+function EmptyNewsState() {
+  return (
+    <div
+      className="flex h-full w-full items-center justify-center p-6 text-center uppercase"
+      style={{ color: "var(--text-muted)", fontSize: "10px" }}
+    >
+      No article attached
+    </div>
+  );
+}
+
+function SkillContentPlaceholder() {
+  return (
+    <div
+      className="flex h-full w-full items-center justify-center p-6 text-center uppercase"
+      style={{ color: "var(--text-muted)", fontSize: "10px" }}
+    >
+      Skill output rendering not yet wired — Phase 3
     </div>
   );
 }

@@ -294,11 +294,50 @@ export interface IndicatorConfig {
  * container's top-left corner. The Canvas uses absolute positioning; bounds
  * are clamped in the store actions so a window can't be dragged off-screen.
  */
+/**
+ * A floating window on the Canvas. Can carry one of several content
+ * kinds — charts are the default and original use, but the Canvas
+ * also hosts news articles pinned from the News page and (in future)
+ * skill outputs that used to land in the Bottom Panel.
+ *
+ * A window with `kind="chart"` uses `datasetId` to find the OHLC data.
+ * A window with `kind="news"` uses `newsItem` to render an article.
+ * A window with `kind="skill"` uses `skillContent` to render an
+ * arbitrary React component registered in a skill-output registry.
+ */
 export interface ChartWindow {
   /** uuid — stable across position updates. */
   id: string;
-  /** Which dataset this window shows. null = empty/placeholder window. */
+  /** What kind of content this window holds. Defaults to "chart" for
+   *  backward compatibility with windows created before the union was
+   *  introduced. */
+  kind?: "chart" | "news" | "skill";
+
+  /** Chart-kind only: which dataset this window shows. null = empty. */
   datasetId: string | null;
+
+  /** News-kind only: the news item rendered in this window. Stored
+   *  inline so the window survives News page unmount. */
+  newsItem?: {
+    id: string;
+    source: string;
+    source_feed_url?: string;
+    category: string;
+    headline: string;
+    summary: string;
+    url: string;
+    published_at: string;
+    published_unix: number;
+    tickers?: string[];
+  };
+
+  /** Skill-kind only: which skill-output component renders inside +
+   *  any serialisable state the component needs. */
+  skillContent?: {
+    componentId: string;   // must match a key in SKILL_OUTPUT_COMPONENTS
+    props?: Record<string, unknown>;
+  };
+
   /** Position in px from Canvas top-left. */
   x: number;
   y: number;
@@ -307,7 +346,7 @@ export interface ChartWindow {
   height: number;
   /** Stacking order. The most recently focused window has the highest z. */
   zIndex: number;
-  /** Optional custom title. Falls back to the dataset's symbol. */
+  /** Optional custom title. Falls back to the dataset's symbol / news source. */
   title?: string;
 }
 

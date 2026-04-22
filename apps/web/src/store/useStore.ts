@@ -229,6 +229,16 @@ interface AppState {
   focusChartWindow: (id: string) => void;
   setChartWindowDataset: (id: string, datasetId: string | null) => void;
 
+  /** Spawn a news article as a floating Canvas window. Returns the new
+   *  window id. Called from the News page's "Pin to Canvas" button. */
+  addNewsWindow: (item: NonNullable<import('@/types').ChartWindow["newsItem"]>) => string;
+
+  /** Which window is currently expanded to Canvas-fill size. null = no
+   *  window expanded. Only one can be expanded at a time; others stay
+   *  mounted underneath but are visually hidden. */
+  expandedWindowId: string | null;
+  setExpandedWindowId: (id: string | null) => void;
+
   // Scripts
   scripts: Script[];
   addScript: (script: Script) => void;
@@ -918,6 +928,60 @@ export const useStore = create<AppState>((set, get) => ({
     const s = get();
     const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
     if (snapped) set({ conversations: snapped });
+  },
+
+  addNewsWindow: (item) => {
+    const wid = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    set((state) => {
+      // Dedupe — if this news item is already pinned, focus it instead
+      // of spawning a duplicate.
+      const existing = state.chartWindows.find(
+        (w) => w.kind === "news" && w.newsItem?.id === item.id
+      );
+      const zTop = state.chartWindows.reduce((m, w) => Math.max(m, w.zIndex), 0) + 1;
+      if (existing) {
+        return {
+          chartWindows: state.chartWindows.map((w) =>
+            w.id === existing.id ? { ...w, zIndex: zTop } : w
+          ),
+          focusedWindowId: existing.id,
+        };
+      }
+      // Cascade placement so multiple pins don't stack on top of each
+      // other. News windows are wider than charts (480x420) because
+      // article copy reads better in a landscape-ish rectangle.
+      const lastW = state.chartWindows[state.chartWindows.length - 1];
+      const x = lastW ? Math.min(lastW.x + 32, 400) : 40;
+      const y = lastW ? Math.min(lastW.y + 32, 300) : 40;
+      const newWindow = {
+        id: wid,
+        kind: "news" as const,
+        datasetId: null,
+        newsItem: item,
+        x, y,
+        width: 480,
+        height: 420,
+        zIndex: zTop,
+        title: item.headline,
+      };
+      return {
+        chartWindows: [...state.chartWindows, newWindow],
+        focusedWindowId: wid,
+      };
+    });
+    const s = get();
+    const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
+    if (snapped) set({ conversations: snapped });
+    return wid;
+  },
+
+  expandedWindowId: null,
+  setExpandedWindowId: (id) => {
+    set({ expandedWindowId: id });
+    // Don't snapshot — expand/collapse is an ephemeral UI state, not
+    // something worth persisting across conversation switches.
   },
 
   // Scripts
