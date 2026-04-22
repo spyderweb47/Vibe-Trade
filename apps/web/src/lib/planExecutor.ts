@@ -30,6 +30,10 @@ import {
   setCanvasSourceOverride,
   clearCanvasSourceOverride,
 } from "@/lib/canvasSourceOverride";
+import {
+  setRequestOrigin,
+  clearRequestOrigin,
+} from "@/lib/requestOrigin";
 import type { StrategyConfig, TraceStep, TraceSubStep, TraceData } from "@/types";
 
 /**
@@ -241,6 +245,14 @@ interface ExecutePlanArgs {
  */
 export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePlanArgs): Promise<void> {
   const { addMessage, updateMessage } = useStore.getState();
+
+  // Remember which conversation initiated this plan. If the user
+  // switches conversations while the plan is running, tool handlers
+  // (e.g. data.dataset.add) route their mutations back to THIS
+  // conversation's persisted snapshot so the chart lands where the
+  // user asked for it — not in whichever session they flipped to.
+  const originConversationId = useStore.getState().activeConversationId;
+  setRequestOrigin(originConversationId);
 
   // Pre-populate activeSkillIds with EVERY skill the plan will touch. This
   // is critical for zero-skill default-agent mode: the BottomPanel computes
@@ -738,6 +750,7 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
     } catch (err) {
       clearInterval(pollId);
       clearCanvasSourceOverride();
+      clearRequestOrigin();
       if (subStepTimer) clearTimeout(subStepTimer);
       const msg = err instanceof Error ? err.message : String(err);
       patchStep(i, { status: "failed", error: msg, subSteps: undefined });
@@ -748,5 +761,6 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
 
   // All steps complete — belt-and-suspenders cleanup
   clearCanvasSourceOverride();
+  clearRequestOrigin();
   patchTrace({ status: "done", title: `Plan complete (${steps.length} step${steps.length !== 1 ? "s" : ""})` });
 }

@@ -13,6 +13,7 @@
 
 import { useStore } from "@/store/useStore";
 import type { ToolCall } from "@/lib/api";
+import { getRequestOrigin } from "@/lib/requestOrigin";
 
 type ToolExecutor = (
   args: unknown,
@@ -326,9 +327,43 @@ const executors: Record<string, ToolExecutor> = {
       },
     };
 
-    // The store's addDataset takes (dataset, chartData, rawData) and
-    // immediately switches the active dataset to the new one.
-    useStore.getState().addDataset(dataset as never, ds.bars as never, ds.bars as never);
+    // Route check — if the user switched conversations while the
+    // /chat request was in flight, the chart needs to land in the
+    // ORIGINATING conversation, not the currently-active one.
+    // Otherwise the user's mental model breaks: they asked for AAPL
+    // on session 1, switched to session 2 to keep working, and
+    // suddenly session 2 has an AAPL chart it didn't ask for.
+    const origin = getRequestOrigin();
+    const currentActive = useStore.getState().activeConversationId;
+    const switchedMidFlight = origin && origin !== currentActive;
+
+    if (switchedMidFlight) {
+      // Origin conversation is no longer active — patch its
+      // persisted snapshot directly. The user sees nothing on their
+      // current screen; when they switch back to the origin, the
+      // chart is there as expected.
+      const ok = useStore.getState().addDatasetToConversation(
+        origin,
+        dataset as never,
+        ds.bars as never,
+        ds.bars as never,
+      );
+      if (!ok) {
+        console.warn(
+          `[skill:${ctx.skillId}] origin conversation ${origin} no longer exists — dropping dataset ${id}. ` +
+          `User may have deleted the session before the fetch returned.`
+        );
+        return;
+      }
+      console.log(
+        `[skill:${ctx.skillId}] routed ${ds.symbol} dataset to origin conversation ${origin} ` +
+        `(active is ${currentActive}) — chart will appear when user switches back.`
+      );
+    } else {
+      // Normal path — origin matches active (or no origin was set,
+      // e.g. from a non-plan code path). Apply to live state.
+      useStore.getState().addDataset(dataset as never, ds.bars as never, ds.bars as never);
+    }
 
     if (backendAlreadyHasIt) {
       // data_fetcher processor already saved bars into the backend

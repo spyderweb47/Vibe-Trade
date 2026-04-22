@@ -231,6 +231,20 @@ interface AppState {
   datasetRawData: Record<string, OHLCBar[]>;
   syncedDatasets: Set<string>;
   addDataset: (dataset: Dataset, chartData: OHLCBar[], rawData: OHLCBar[]) => void;
+
+  /** Apply a dataset + chart window to a SPECIFIC conversation's
+   *  persisted snapshot without touching live state. Used when a
+   *  chat request completes after the user has switched conversations
+   *  mid-flight — the chart needs to land in the originating session,
+   *  not the currently-active one. Returns true if the conversation
+   *  was found and updated; false if the id no longer exists (user
+   *  deleted the conversation). */
+  addDatasetToConversation: (
+    conversationId: string,
+    dataset: Dataset,
+    chartData: OHLCBar[],
+    rawData: OHLCBar[],
+  ) => boolean;
   markSynced: (id: string) => void;
   setActiveDataset: (id: string | null) => void;
 
@@ -827,6 +841,76 @@ export const useStore = create<AppState>((set, get) => ({
     const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
     if (snapped) set({ conversations: snapped });
   },
+
+  addDatasetToConversation: (conversationId, dataset, chartData, rawData) => {
+    let found = false;
+    set((state) => {
+      const idx = state.conversations.findIndex((c) => c.id === conversationId);
+      if (idx === -1) return {} as Partial<typeof state>;
+      found = true;
+
+      const convo = state.conversations[idx];
+      // Existing snapshot data — guard every field because older
+      // conversations may have been created before these fields
+      // existed.
+      const prevDatasets = convo.datasets || [];
+      const prevDatasetChartData = convo.datasetChartData || {};
+      const prevChartWindows = convo.chartWindows || [];
+
+      // Skip if this dataset was already added (guards against a
+      // duplicate tool_call firing or the user re-sending the same
+      // message).
+      if (prevDatasets.some((d) => d.id === dataset.id)) {
+        return {} as Partial<typeof state>;
+      }
+
+      // Cascade window placement same as live addDataset.
+      const DEFAULT_W = 560;
+      const DEFAULT_H = 360;
+      const last = prevChartWindows[prevChartWindows.length - 1];
+      const isFirst = prevChartWindows.length === 0;
+      const cascadeX = isFirst ? 20 : (last?.x ?? 0) + 32;
+      const cascadeY = isFirst ? 20 : (last?.y ?? 0) + 32;
+      const w = last?.width && last.width > 0 ? last.width : DEFAULT_W;
+      const h = last?.height && last.height > 0 ? last.height : DEFAULT_H;
+      const zTop = prevChartWindows.reduce((m, cw) => Math.max(m, cw.zIndex), 0) + 1;
+      const wid = (typeof crypto !== "undefined" && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const newChartWindow = {
+        id: wid,
+        datasetId: dataset.id,
+        x: cascadeX, y: cascadeY,
+        width: w, height: h,
+        zIndex: zTop,
+      };
+
+      const updated: Conversation = {
+        ...convo,
+        // Snapshot the metadata shape (id/name/metadata) — matches
+        // what _snapshotLiveStateInto writes.
+        datasets: [...prevDatasets, { id: dataset.id, name: dataset.name, metadata: dataset.metadata }],
+        datasetChartData: { ...prevDatasetChartData, [dataset.id]: chartData },
+        chartWindows: [...prevChartWindows, newChartWindow],
+        focusedWindowId: wid,
+        activeDataset: dataset.id,
+        chartData,
+        updatedAt: Date.now(),
+      };
+
+      const nextConversations = [...state.conversations];
+      nextConversations[idx] = updated;
+      nextConversations.sort((a, b) => b.updatedAt - a.updatedAt);
+      savePersistedConversations(nextConversations, state.activeConversationId);
+      return { conversations: nextConversations };
+    });
+    // `rawData` is only used by the live addDataset path for the CSV
+    // raw-bar cache; the persisted conversation snapshot doesn't
+    // carry it. Callers who need raw bars later will re-fetch.
+    void rawData;
+    return found;
+  },
+
   markSynced: (id) =>
     set((state) => ({
       syncedDatasets: new Set([...state.syncedDatasets, id]),

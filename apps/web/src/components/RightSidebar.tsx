@@ -4,6 +4,7 @@ import { useState, useRef, useEffect } from "react";
 import { useStore } from "@/store/useStore";
 import { ScriptEditor } from "./ScriptEditor";
 import { sendChat } from "@/lib/api";
+import { setRequestOrigin, clearRequestOrigin } from "@/lib/requestOrigin";
 import { executePatternScript } from "@/lib/scriptExecutor";
 import { runPatternScriptWithAutoFix, runStrategyWithAutoFix } from "@/lib/planExecutor";
 import { executeStrategy } from "@/lib/strategyExecutor";
@@ -224,13 +225,22 @@ export function RightSidebar() {
         .getState()
         .chartWindows.map((w) => w.datasetId)
         .filter((id): id is string => Boolean(id));
-      const result = await sendChat(text, activeMode, {
-        dataset_id: activeDataset,
-        dataset_ids: canvasDatasetIds,
-        pattern_script: isNewFingerprint ? "" : currentScript,
-        strategy_config: strategyConfig || undefined,
-        pending_fingerprint: isNewFingerprint ? undefined : (pendingFingerprint || undefined),
-      });
+      // Tag this request with the originating conversation id. If the
+      // user switches sessions mid-flight, tool handlers route the
+      // chart back to the session that asked for it.
+      setRequestOrigin(useStore.getState().activeConversationId);
+      let result;
+      try {
+        result = await sendChat(text, activeMode, {
+          dataset_id: activeDataset,
+          dataset_ids: canvasDatasetIds,
+          pattern_script: isNewFingerprint ? "" : currentScript,
+          strategy_config: strategyConfig || undefined,
+          pending_fingerprint: isNewFingerprint ? undefined : (pendingFingerprint || undefined),
+        });
+      } finally {
+        clearRequestOrigin();
+      }
 
       if (isNewFingerprint) setPendingFingerprint(null);
 
