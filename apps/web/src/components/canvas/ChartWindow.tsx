@@ -331,26 +331,34 @@ function WindowTitleBar({
             </svg>
           )}
         </button>
-        {/* Close */}
-        <button
-          onClick={onClose}
-          onMouseDown={(e) => e.stopPropagation()}
-          className="flex h-4 w-4 items-center justify-center transition-colors"
-          style={{ color: "var(--text-muted)" }}
-          title="Close"
-          onMouseEnter={(e) => {
-            e.currentTarget.style.background = "rgba(239, 68, 68, 0.18)";
-            e.currentTarget.style.color = "#ef4444";
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.style.background = "transparent";
-            e.currentTarget.style.color = "var(--text-muted)";
-          }}
-        >
-          <svg className="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </button>
+        {/* Close — hidden in expanded mode. When a window is blown up
+            to fullscreen, the × sits close to the ⛶ collapse button
+            and users routinely click it by accident thinking they're
+            just closing the expanded view (not removing the node
+            entirely). In expanded mode, close the overlay via the
+            collapse button or by clicking the backdrop; actual node
+            removal stays available in windowed mode. */}
+        {!expanded && (
+          <button
+            onClick={onClose}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="flex h-4 w-4 items-center justify-center transition-colors"
+            style={{ color: "var(--text-muted)" }}
+            title="Close"
+            onMouseEnter={(e) => {
+              e.currentTarget.style.background = "rgba(239, 68, 68, 0.18)";
+              e.currentTarget.style.color = "#ef4444";
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.background = "transparent";
+              e.currentTarget.style.color = "var(--text-muted)";
+            }}
+          >
+            <svg className="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        )}
       </div>
     </div>
   );
