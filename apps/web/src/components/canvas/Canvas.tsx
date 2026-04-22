@@ -125,29 +125,25 @@ export function Canvas() {
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
 
-      if (e.ctrlKey || e.metaKey) {
-        // Zoom at cursor
-        setTransform((prev) => {
-          const delta = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-          const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * delta));
-          const worldX = (cx - prev.x) / prev.scale;
-          const worldY = (cy - prev.y) / prev.scale;
-          return {
-            x: cx - worldX * nextScale,
-            y: cy - worldY * nextScale,
-            scale: nextScale,
-          };
-        });
-      } else {
-        // Pan. Shift converts vertical wheel to horizontal pan.
-        const dx = e.shiftKey ? e.deltaY : e.deltaX;
-        const dy = e.shiftKey ? 0 : e.deltaY;
-        setTransform((prev) => ({
-          x: prev.x - dx,
-          y: prev.y - dy,
-          scale: prev.scale,
-        }));
-      }
+      // Zoom at cursor — any wheel direction. Trackpad pinch gestures
+      // on macOS also fire wheel events with ctrlKey set, which is
+      // handled naturally here because we zoom regardless of modifier.
+      setTransform((prev) => {
+        // Normalise deltaY — trackpad wheel emits small values while
+        // mouse wheel emits larger steps. Softer zoom factor for
+        // smaller deltas keeps trackpad feeling smooth.
+        const absDelta = Math.min(Math.abs(e.deltaY), 100);
+        const stepFactor = 1 + absDelta * 0.003;  // roughly 1.01–1.3
+        const delta = e.deltaY < 0 ? stepFactor : 1 / stepFactor;
+        const nextScale = Math.max(0.25, Math.min(2.5, prev.scale * delta));
+        const worldX = (cx - prev.x) / prev.scale;
+        const worldY = (cy - prev.y) / prev.scale;
+        return {
+          x: cx - worldX * nextScale,
+          y: cy - worldY * nextScale,
+          scale: nextScale,
+        };
+      });
     };
 
     // passive: false is essential for preventDefault() to work.
@@ -167,29 +163,46 @@ export function Canvas() {
   }, []);
 
   // Wheel handling — attached via a native non-passive listener below
-  // (useEffect) so we can preventDefault on Ctrl+wheel reliably.
-  // React's synthetic onWheel is passive by default in some browsers,
-  // which means browser-level page zoom fires before our handler runs.
+  // so preventDefault reliably stops browser-level page zoom.
   //
-  // Behaviour:
-  //   wheel (no mod)   → pan the canvas (deltaY vertical, deltaX horizontal)
-  //   Shift + wheel    → force horizontal pan (common in designer tools)
-  //   Ctrl/Cmd + wheel → zoom at cursor (scale 0.25×-2.5×)
+  // Behaviour (Figma-style):
+  //   Wheel (any modifier) → zoom at cursor (scale 0.25×–2.5×)
   //
-  // When the wheel lands on something scrollable inside a window
-  // (news article body, skill-output list), the browser's native
-  // bubbling handles it — our listener attached to the outer
-  // container only sees events that bubbled past the inner scroll.
+  // Wheel no longer pans — panning is on left-click drag over the
+  // canvas background instead. When the wheel lands on scrollable
+  // content inside a window, the browser's native bubbling lets the
+  // window scroll first; only unhandled events reach the canvas.
 
-  // Pan: middle-mouse drag, right-mouse drag, or space+drag.
+  // Pan activation rules:
+  //   Left-click on EMPTY canvas (not over a window) → pan
+  //   Middle-click anywhere                          → pan
+  //   Right-click drag anywhere                      → pan
+  //   Space-hold + any-button drag                   → pan
+  //
+  // Windows' Rnd components attach their own pointerdown handlers and
+  // call stopPropagation, so left-clicks on the title bar or window
+  // body never reach this handler — they drag the window as before.
   const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    // Space-hold: pan with any button. Otherwise: only middle or right.
+    const isLeft = e.button === 0;
     const isMiddle = e.button === 1;
     const isRight = e.button === 2;
-    if (!spaceDown && !isMiddle && !isRight) return;
-    // Don't pan when pointerdown lands on a window; rnd/windows eat those.
-    if ((e.target as HTMLElement).closest(".chart-window-drag-handle") ||
-        (e.target as HTMLElement).closest(".react-draggable")) return;
+
+    // For a left-click, we only pan if the target is the canvas
+    // background (or the world div) — NOT any window descendant.
+    // `closest` returns non-null for anything inside a window.
+    const targetEl = e.target as HTMLElement;
+    const overWindow =
+      targetEl.closest(".react-draggable") ||
+      targetEl.closest(".chart-window-drag-handle");
+
+    const shouldPan =
+      spaceDown ||
+      isMiddle ||
+      isRight ||
+      (isLeft && !overWindow);
+
+    if (!shouldPan) return;
+
     e.preventDefault();
     setIsPanning(true);
     const startX = e.clientX;
@@ -265,9 +278,12 @@ export function Canvas() {
 
   const hasWindows = windows.length > 0;
 
-  // Pan cursor: grab when space-held, grabbing while panning. Normal
-  // cursor by default so clicks on windows still behave naturally.
-  const cursor = isPanning ? "grabbing" : spaceDown ? "grab" : "default";
+  // Pan cursor: grab hints the empty canvas as draggable. Grabbing
+  // while an actual pan is in flight. Windows override with their own
+  // cursors (cursor-move on title bars, pointer on buttons) — the
+  // browser picks the innermost element's cursor, so our "grab"
+  // default only shows over the grid background.
+  const cursor = isPanning ? "grabbing" : spaceDown ? "grab" : "grab";
 
   // Background grid size scales with zoom so dots feel consistent.
   const gridSize = 24 * transform.scale;
@@ -364,7 +380,7 @@ function ZoomToolbar({ scale, onZoomIn, onZoomOut, onFit, onReset }: ZoomToolbar
         className="px-2 uppercase tracking-wider"
         style={{ color: "var(--text-muted)", fontSize: "8px" }}
       >
-        Scroll to pan · Ctrl+Scroll zoom · Ctrl+0 reset
+        Scroll zoom · L-click drag pans · Ctrl+0 reset
       </span>
     </div>
   );
@@ -404,8 +420,9 @@ function CanvasEmptyState() {
       </div>
       <div className="max-w-[360px] text-[10px] leading-relaxed">
         Ask the AI in the chat to fetch data — a chart window opens here for
-        each fetch. Drag the title bar to move, resize from any corner,
-        × to close, ⛶ to expand. Ctrl+wheel zooms, space+drag pans.
+        each fetch. Drag the title bar to move a window, resize from any
+        corner, × to close, ⛶ to expand. Scroll to zoom; left-click drag
+        on the empty canvas to pan.
       </div>
     </div>
   );
