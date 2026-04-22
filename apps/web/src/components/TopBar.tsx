@@ -61,9 +61,9 @@ function useGitHubStars(): number | null {
 // route gets the amber bar underneath. Each entry points to a route
 // created as a separate Next.js App Router page at apps/web/src/app/.
 const NAV_ITEMS: Array<{ href: string; label: string; mnemonic: string }> = [
+  { href: "/dashboard", label: "Dashboard", mnemonic: "DASH" },
   { href: "/",          label: "Canvas",    mnemonic: "CNVS" },
   { href: "/news",      label: "News",      mnemonic: "NEWS" },
-  { href: "/dashboard", label: "Dashboard", mnemonic: "DASH" },
 ];
 
 export function TopBar({ onToggleSidebar, sidebarCollapsed }: TopBarProps) {

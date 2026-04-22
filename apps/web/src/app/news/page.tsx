@@ -1,153 +1,135 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useCallback } from "react";
 import { TopBar } from "@/components/TopBar";
+import { fetchNews, type NewsItem, type NewsFeedStatus } from "@/lib/api";
 
 /**
  * News page — Bloomberg Terminal-style feed reader.
  *
- * Layout:
- *   TopBar                                                        24px
- *   Command line header (NEWS <filter> <GO>)                      24px
- *   ┌─ Categories ──┬── Feed list ──────┬── Article preview ────┐
- *   │ MARKETS       │ 14:30 RTRS BTC…   │  Full headline         │
- *   │ REGULATORS    │ 14:22 BBG ECB…    │  Source · timestamp    │
- *   │ REGIONAL      │ 13:58 WSJ OIL…    │  Body excerpt          │
- *   │ CRYPTO        │ …                 │  [Read original ↗]     │
- *   │ TECH          │                   │                        │
- *   │ GEOPOLITICS   │                   │                        │
- *   └───────────────┴───────────────────┴────────────────────────┘
+ * Phase 2.2: wired to the backend /news/rss endpoint which aggregates
+ * real RSS feeds (Reuters, Bloomberg, WSJ, SEC, Fed, BBC, CoinDesk,
+ * TechCrunch, ...) with a 5-min server-side cache.
  *
- * Phase 2.1 (this file): skeleton UI with placeholder data so the
- * layout + visual language can be reviewed.
- *
- * Phase 2.2 (next): wire to /news/rss backend endpoint that fetches
- * + parses the RSS feeds catalogued in API_INTEGRATION_GUIDE.md
- * (Reuters, Bloomberg, WSJ, SEC, Fed, ECB, BBC, CoinDesk, etc.).
+ * Auto-refresh: polls every 60s. Manual refresh via R button. Stale
+ * sources show in the status bar at bottom.
  */
 
-// Mirrors the categorisation in API_INTEGRATION_GUIDE.md section 8.
-const NEWS_CATEGORIES: Array<{ id: string; label: string; color: string; count: number }> = [
-  { id: "markets",      label: "Markets",      color: "var(--accent)",  count: 48 },
-  { id: "regulators",   label: "Regulators",   color: "var(--up)",      count: 12 },
-  { id: "regional",     label: "Regional",     color: "var(--info)",    count: 23 },
-  { id: "crypto",       label: "Crypto",       color: "var(--alert)",   count: 31 },
-  { id: "tech",         label: "Tech",         color: "#a78bfa",        count: 19 },
-  { id: "geopolitics",  label: "Geopolitics",  color: "var(--down)",    count: 15 },
-];
+// Keep the category metadata client-side — labels + swatch colours.
+// The backend returns the canonical slugs via /news/rss.
+const CATEGORY_META: Record<string, { label: string; color: string }> = {
+  markets:     { label: "Markets",     color: "var(--accent)" },
+  regulators:  { label: "Regulators",  color: "var(--up)" },
+  regional:    { label: "Regional",    color: "var(--info)" },
+  crypto:      { label: "Crypto",      color: "var(--alert)" },
+  tech:        { label: "Tech",        color: "#a78bfa" },
+  geopolitics: { label: "Geopolitics", color: "var(--down)" },
+};
 
-// Sample source metadata — full list sourced at runtime from backend in Phase 2.2.
-const SAMPLE_SOURCES = [
-  "Reuters", "Bloomberg", "WSJ", "CNBC", "SEC", "FED",
-  "ECB", "BBC", "CoinDesk", "TechCrunch",
-];
-
-// Placeholder items — replaced by real RSS aggregation in Phase 2.2.
-interface NewsItem {
-  id: string;
-  category: string;
-  source: string;
-  ticker?: string;
-  headline: string;
-  summary: string;
-  url: string;
-  publishedAt: string;   // ISO 8601
-}
-
-const PLACEHOLDER_ITEMS: NewsItem[] = [
-  {
-    id: "p1",
-    category: "markets",
-    source: "RTRS",
-    ticker: "BTC",
-    headline: "Bitcoin climbs 2.4% as spot ETF inflows hit weekly high",
-    summary: "Net inflows into US-listed spot Bitcoin ETFs topped $980m last week, the strongest five-session stretch since March, according to issuer data.",
-    url: "https://example.com/1",
-    publishedAt: "2026-04-22T14:30:00Z",
-  },
-  {
-    id: "p2",
-    category: "regulators",
-    source: "SEC",
-    headline: "SEC proposes updated disclosure rules for digital-asset intermediaries",
-    summary: "The agency released a 214-page proposal covering registration, custody, and customer-fund segregation for crypto platforms operating in US markets.",
-    url: "https://example.com/2",
-    publishedAt: "2026-04-22T13:05:00Z",
-  },
-  {
-    id: "p3",
-    category: "markets",
-    source: "BBG",
-    ticker: "AAPL",
-    headline: "Apple supplier orders signal muted demand ahead of June-quarter print",
-    summary: "Foxconn and Pegatron reported sequential declines in March component bookings, according to supply-chain trackers.",
-    url: "https://example.com/3",
-    publishedAt: "2026-04-22T12:44:00Z",
-  },
-  {
-    id: "p4",
-    category: "geopolitics",
-    source: "FT",
-    headline: "Gulf producers discuss voluntary output adjustment ahead of OPEC+ meeting",
-    summary: "Saudi Arabia and UAE officials met in Riyadh to align positions ahead of the June ministerial, sources with knowledge of the talks said.",
-    url: "https://example.com/4",
-    publishedAt: "2026-04-22T11:15:00Z",
-  },
-  {
-    id: "p5",
-    category: "crypto",
-    source: "TBLK",
-    ticker: "ETH",
-    headline: "Ethereum gas fees slump to 11-month lows as L2 activity dominates",
-    summary: "Daily transaction fees on Ethereum mainnet fell below $1.20 median for the first time since May, as user activity migrates to Base and Arbitrum.",
-    url: "https://example.com/5",
-    publishedAt: "2026-04-22T10:02:00Z",
-  },
-];
-
-function formatRelative(iso: string): string {
-  try {
-    const ts = new Date(iso).getTime() / 1000;
-    const now = Date.now() / 1000;
-    const diff = now - ts;
-    if (diff < 60) return "just now";
-    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-    return `${Math.floor(diff / 86400)}d ago`;
-  } catch {
-    return iso;
-  }
+function formatRelative(unixSec: number): string {
+  const now = Date.now() / 1000;
+  const diff = now - unixSec;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
 }
 
 function formatTimeUTC(iso: string): string {
   try {
     const d = new Date(iso);
-    return d.toISOString().slice(11, 16);  // HH:MM
+    return d.toISOString().slice(11, 16);
   } catch {
     return "--:--";
   }
 }
 
+const POLL_INTERVAL_MS = 60_000;
+
 export default function NewsPage() {
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string>(PLACEHOLDER_ITEMS[0]?.id ?? "");
   const [sourceFilter, setSourceFilter] = useState<string>("");
+  const [selectedId, setSelectedId] = useState<string>("");
 
+  const [items, setItems] = useState<NewsItem[]>([]);
+  const [statuses, setStatuses] = useState<NewsFeedStatus[]>([]);
+  const [categories, setCategories] = useState<string[]>(Object.keys(CATEGORY_META));
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fetchedAt, setFetchedAt] = useState<string>("");
+  const [cached, setCached] = useState<boolean>(false);
+
+  // Fetch function — shared by initial load, category change, and polling
+  const load = useCallback(async (opts: { nocache?: boolean } = {}) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchNews({
+        category: activeCategory ?? undefined,
+        limit: 200,
+        nocache: opts.nocache,
+      });
+      setItems(res.items);
+      setStatuses(res.statuses);
+      setCategories(res.categories.length > 0 ? res.categories : Object.keys(CATEGORY_META));
+      setFetchedAt(res.fetched_at);
+      setCached(res.cached);
+      // Preserve selection if still in the list; else default to first
+      setSelectedId((prev) =>
+        res.items.some((it) => it.id === prev) ? prev : res.items[0]?.id ?? ""
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [activeCategory]);
+
+  // Load on mount + whenever activeCategory changes
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Poll every 60s
+  useEffect(() => {
+    const id = setInterval(() => load(), POLL_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [load]);
+
+  // Client-side source filter (backend supports it too but filtering
+  // locally from the cached category payload avoids a round-trip)
   const filtered = useMemo(() => {
-    return PLACEHOLDER_ITEMS.filter((item) => {
-      if (activeCategory && item.category !== activeCategory) return false;
-      if (sourceFilter && !item.source.toLowerCase().includes(sourceFilter.toLowerCase())) return false;
-      return true;
-    });
-  }, [activeCategory, sourceFilter]);
+    if (!sourceFilter.trim()) return items;
+    const s = sourceFilter.trim().toLowerCase();
+    return items.filter((it) => it.source.toLowerCase().includes(s));
+  }, [items, sourceFilter]);
 
   const selected = filtered.find((i) => i.id === selectedId) ?? filtered[0] ?? null;
+
+  const okCount = statuses.filter((s) => s.ok).length;
+  const failCount = statuses.filter((s) => !s.ok).length;
+
+  // Per-category counts for the sidebar badges
+  const countsByCategory = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const it of items) {
+      m[it.category] = (m[it.category] ?? 0) + 1;
+    }
+    return m;
+  }, [items]);
+
+  // Unique source mnemonics for the "Sources" sidebar list
+  const uniqueSources = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of items) set.add(it.source);
+    return Array.from(set).sort();
+  }, [items]);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: "var(--bg)" }}>
       <TopBar />
 
-      {/* Command-line header — Bloomberg panel style */}
+      {/* Command-line header */}
       <div className="cmd-line shrink-0">
         <span style={{ color: "var(--accent)" }}>NEWS</span>
         <span style={{ color: "var(--text-muted)" }}>|</span>
@@ -158,14 +140,27 @@ export default function NewsPage() {
           onChange={(e) => setSourceFilter(e.target.value)}
         />
         <span className="go-indicator">&lt;GO&gt;</span>
+        <button
+          onClick={() => load({ nocache: true })}
+          className="flex items-center gap-1 px-2 h-5 font-bold uppercase transition-colors hover:bg-[var(--surface-3)]"
+          style={{
+            color: "var(--text-secondary)",
+            border: "1px solid var(--border)",
+            fontSize: "9px",
+          }}
+          title="Force refresh (bypass cache)"
+          disabled={loading}
+        >
+          {loading ? "…" : "R"} Refresh
+        </button>
         <span style={{ color: "var(--text-tertiary)", fontSize: "9px", marginLeft: 8 }}>
-          {filtered.length} of {PLACEHOLDER_ITEMS.length} items · placeholder data · Phase 2.2 wires real RSS
+          {filtered.length} items · {okCount}/{okCount + failCount} sources ok · {cached ? "cached" : "live"}
         </span>
       </div>
 
       {/* Main 3-column split */}
       <div className="flex flex-1 overflow-hidden">
-        {/* Categories column */}
+        {/* Categories + sources column */}
         <div
           className="flex w-44 shrink-0 flex-col overflow-y-auto"
           style={{ borderRight: "1px solid var(--border)", background: "var(--surface-2)" }}
@@ -178,7 +173,7 @@ export default function NewsPage() {
           </div>
           <button
             onClick={() => setActiveCategory(null)}
-            className="flex items-center justify-between px-2 py-1.5 text-left font-semibold uppercase transition-colors"
+            className="flex items-center justify-between px-2 py-1.5 text-left font-semibold uppercase transition-colors hover:bg-[var(--surface-3)]"
             style={{
               color: activeCategory === null ? "var(--accent)" : "var(--text-secondary)",
               background: activeCategory === null ? "var(--surface-3)" : "transparent",
@@ -189,15 +184,17 @@ export default function NewsPage() {
           >
             <span>All Feeds</span>
             <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>
-              {PLACEHOLDER_ITEMS.length}
+              {items.length}
             </span>
           </button>
-          {NEWS_CATEGORIES.map((cat) => {
-            const isActive = activeCategory === cat.id;
+          {categories.map((cat) => {
+            const meta = CATEGORY_META[cat] ?? { label: cat, color: "var(--text-tertiary)" };
+            const isActive = activeCategory === cat;
+            const count = countsByCategory[cat] ?? 0;
             return (
               <button
-                key={cat.id}
-                onClick={() => setActiveCategory(isActive ? null : cat.id)}
+                key={cat}
+                onClick={() => setActiveCategory(isActive ? null : cat)}
                 className="flex items-center justify-between px-2 py-1.5 text-left font-semibold uppercase transition-colors hover:bg-[var(--surface-3)]"
                 style={{
                   color: isActive ? "var(--accent)" : "var(--text-secondary)",
@@ -208,41 +205,56 @@ export default function NewsPage() {
                 }}
               >
                 <span className="flex items-center gap-2">
-                  <span className="h-2 w-2 shrink-0" style={{ background: cat.color }} />
-                  <span>{cat.label}</span>
+                  <span className="h-2 w-2 shrink-0" style={{ background: meta.color }} />
+                  <span>{meta.label}</span>
                 </span>
                 <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>
-                  {cat.count}
+                  {count}
                 </span>
               </button>
             );
           })}
 
-          <div
-            className="mt-4 px-2 py-1.5 font-bold uppercase tracking-wider"
-            style={{ color: "var(--text-tertiary)", fontSize: "9px", borderBottom: "1px solid var(--border-subtle)" }}
-          >
-            Sources
-          </div>
-          <div className="flex flex-col" style={{ fontSize: "10px" }}>
-            {SAMPLE_SOURCES.map((src) => (
-              <button
-                key={src}
-                onClick={() => setSourceFilter(sourceFilter === src ? "" : src)}
-                className="px-2 py-1 text-left uppercase hover:bg-[var(--surface-3)]"
-                style={{
-                  color: sourceFilter === src ? "var(--accent)" : "var(--text-tertiary)",
-                }}
+          {uniqueSources.length > 0 && (
+            <>
+              <div
+                className="mt-4 px-2 py-1.5 font-bold uppercase tracking-wider"
+                style={{ color: "var(--text-tertiary)", fontSize: "9px", borderBottom: "1px solid var(--border-subtle)" }}
               >
-                · {src}
-              </button>
-            ))}
-          </div>
+                Sources ({uniqueSources.length})
+              </div>
+              <div className="flex flex-col" style={{ fontSize: "10px" }}>
+                {uniqueSources.map((src) => {
+                  const srcStatus = statuses.find((s) => s.source === src);
+                  const srcOk = srcStatus?.ok !== false;
+                  return (
+                    <button
+                      key={src}
+                      onClick={() => setSourceFilter(sourceFilter === src ? "" : src)}
+                      className="flex items-center justify-between px-2 py-1 text-left uppercase hover:bg-[var(--surface-3)]"
+                      style={{
+                        color: sourceFilter === src ? "var(--accent)" : "var(--text-tertiary)",
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span
+                          className="h-1.5 w-1.5 shrink-0"
+                          style={{ background: srcOk ? "var(--up)" : "var(--down)" }}
+                          title={srcOk ? "Feed OK" : "Feed error"}
+                        />
+                        {src}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </div>
 
         {/* Feed list */}
         <div
-          className="flex w-[420px] shrink-0 flex-col overflow-y-auto"
+          className="flex w-[440px] shrink-0 flex-col overflow-y-auto"
           style={{ borderRight: "1px solid var(--border)" }}
         >
           <div
@@ -255,7 +267,33 @@ export default function NewsPage() {
             <span style={{ color: "var(--text-muted)" }}>UTC</span>
           </div>
 
-          {filtered.length === 0 ? (
+          {loading && items.length === 0 ? (
+            <div
+              className="flex flex-1 items-center justify-center px-4 text-center uppercase"
+              style={{ color: "var(--text-tertiary)", fontSize: "10px" }}
+            >
+              Loading feeds...
+            </div>
+          ) : error ? (
+            <div
+              className="flex flex-1 flex-col items-center justify-center px-4 text-center gap-2"
+              style={{ color: "var(--down)", fontSize: "10px" }}
+            >
+              <div className="font-bold uppercase">Error loading news</div>
+              <div style={{ color: "var(--text-tertiary)" }}>{error}</div>
+              <button
+                onClick={() => load({ nocache: true })}
+                className="mt-2 px-3 py-1 uppercase font-bold"
+                style={{
+                  background: "var(--accent)",
+                  color: "#000000",
+                  fontSize: "10px",
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : filtered.length === 0 ? (
             <div
               className="flex flex-1 items-center justify-center px-4 text-center uppercase"
               style={{ color: "var(--text-tertiary)", fontSize: "10px" }}
@@ -266,7 +304,7 @@ export default function NewsPage() {
             <ul className="flex-1">
               {filtered.map((item) => {
                 const isSelected = item.id === selected?.id;
-                const cat = NEWS_CATEGORIES.find((c) => c.id === item.category);
+                const meta = CATEGORY_META[item.category] ?? { label: item.category, color: "var(--text-tertiary)" };
                 return (
                   <li key={item.id}>
                     <button
@@ -282,21 +320,21 @@ export default function NewsPage() {
                         className="shrink-0 font-mono tabular-nums"
                         style={{ color: "var(--text-muted)", fontSize: "10px" }}
                       >
-                        {formatTimeUTC(item.publishedAt)}
+                        {formatTimeUTC(item.published_at)}
                       </span>
                       <span
-                        className="shrink-0 font-bold uppercase"
-                        style={{ color: cat?.color || "var(--text-tertiary)", fontSize: "10px", width: "36px" }}
+                        className="shrink-0 font-bold uppercase truncate"
+                        style={{ color: meta.color, fontSize: "10px", width: "40px" }}
                       >
                         {item.source}
                       </span>
                       <span className="min-w-0 flex-1">
-                        {item.ticker && (
+                        {item.tickers.length > 0 && (
                           <span
                             className="mr-1 font-bold uppercase"
                             style={{ color: "var(--info)", fontSize: "10px" }}
                           >
-                            {item.ticker}
+                            {item.tickers.slice(0, 2).join(" ")}
                           </span>
                         )}
                         <span
@@ -317,45 +355,47 @@ export default function NewsPage() {
         {/* Article preview */}
         <div className="flex flex-1 flex-col overflow-y-auto">
           {selected ? (
-            <article className="max-w-3xl p-4 font-sans">
-              <div className="mb-2 flex items-center gap-2" style={{ fontSize: "10px" }}>
+            <article className="max-w-3xl p-4">
+              <div className="mb-2 flex items-center gap-2 flex-wrap" style={{ fontSize: "10px" }}>
                 <span
                   className="font-bold uppercase"
-                  style={{ color: NEWS_CATEGORIES.find((c) => c.id === selected.category)?.color || "var(--accent)" }}
+                  style={{ color: (CATEGORY_META[selected.category]?.color) || "var(--accent)" }}
                 >
                   {selected.source}
                 </span>
                 <span style={{ color: "var(--text-muted)" }}>·</span>
                 <span style={{ color: "var(--text-tertiary)" }}>
-                  {formatTimeUTC(selected.publishedAt)} UTC · {formatRelative(selected.publishedAt)}
+                  {formatTimeUTC(selected.published_at)} UTC · {formatRelative(selected.published_unix)}
                 </span>
-                {selected.ticker && (
+                {selected.tickers.length > 0 && (
                   <>
                     <span style={{ color: "var(--text-muted)" }}>·</span>
                     <span className="font-bold uppercase" style={{ color: "var(--info)" }}>
-                      {selected.ticker}
+                      {selected.tickers.join(" ")}
                     </span>
                   </>
                 )}
                 <span style={{ color: "var(--text-muted)" }}>·</span>
                 <span className="uppercase" style={{ color: "var(--text-tertiary)" }}>
-                  {NEWS_CATEGORIES.find((c) => c.id === selected.category)?.label}
+                  {CATEGORY_META[selected.category]?.label ?? selected.category}
                 </span>
               </div>
 
               <h1
-                className="mb-3 font-bold leading-tight"
-                style={{ color: "var(--text-primary)", fontSize: "18px", fontFamily: "var(--font-sans)" }}
+                className="mb-3 font-bold leading-tight font-sans"
+                style={{ color: "var(--text-primary)", fontSize: "18px" }}
               >
                 {selected.headline}
               </h1>
 
-              <p
-                className="leading-relaxed"
-                style={{ color: "var(--text-secondary)", fontSize: "13px", fontFamily: "var(--font-sans)" }}
-              >
-                {selected.summary}
-              </p>
+              {selected.summary && (
+                <p
+                  className="leading-relaxed font-sans"
+                  style={{ color: "var(--text-secondary)", fontSize: "13px" }}
+                >
+                  {selected.summary}
+                </p>
+              )}
 
               <a
                 href={selected.url}
@@ -375,18 +415,9 @@ export default function NewsPage() {
                 </svg>
               </a>
 
-              {/* Placeholder notice */}
-              <div
-                className="mt-6 border-l-2 p-3"
-                style={{ borderColor: "var(--alert)", background: "rgba(255, 214, 0, 0.04)", fontSize: "10px", fontFamily: "var(--font-mono)" }}
-              >
-                <div className="font-bold uppercase" style={{ color: "var(--alert)" }}>Placeholder Data</div>
-                <p className="mt-1" style={{ color: "var(--text-secondary)" }}>
-                  Phase 2.2 will wire this page to a backend <code>/news/rss</code> endpoint that
-                  aggregates real feeds from Reuters, Bloomberg, WSJ, SEC, Fed, ECB, BBC,
-                  CoinDesk, and other sources listed in the API integration guide. Expect real
-                  data within the next commit.
-                </p>
+              {/* Show originating feed for transparency */}
+              <div className="mt-4" style={{ fontSize: "9px", color: "var(--text-muted)" }}>
+                From: <span style={{ fontFamily: "var(--font-mono)" }}>{selected.source_feed_url}</span>
               </div>
             </article>
           ) : (
@@ -394,10 +425,35 @@ export default function NewsPage() {
               className="flex flex-1 items-center justify-center uppercase"
               style={{ color: "var(--text-tertiary)", fontSize: "10px" }}
             >
-              Select a headline to read
+              {loading ? "Loading..." : "Select a headline to read"}
             </div>
           )}
         </div>
+      </div>
+
+      {/* Status bar */}
+      <div
+        className="shrink-0 flex items-center gap-3 px-2 h-5 uppercase"
+        style={{
+          background: "var(--surface-2)",
+          borderTop: "1px solid var(--border)",
+          fontSize: "9px",
+          color: "var(--text-tertiary)",
+        }}
+      >
+        <span>
+          Last fetch: {fetchedAt ? formatTimeUTC(fetchedAt) + " UTC" : "—"}
+        </span>
+        <span style={{ color: "var(--text-muted)" }}>·</span>
+        <span>{okCount} feeds OK</span>
+        {failCount > 0 && (
+          <>
+            <span style={{ color: "var(--text-muted)" }}>·</span>
+            <span style={{ color: "var(--down)" }}>{failCount} stale</span>
+          </>
+        )}
+        <span style={{ color: "var(--text-muted)" }}>·</span>
+        <span>Auto-refresh 60s · 5min server cache</span>
       </div>
     </div>
   );

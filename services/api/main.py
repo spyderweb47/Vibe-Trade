@@ -50,7 +50,7 @@ if _env_file.exists():
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from services.api.routers import upload, patterns, strategies, backtest, simulation, analysis, indicators, chat
+from services.api.routers import upload, patterns, strategies, backtest, simulation, analysis, indicators, chat, news
 from services.api.store import store
 
 app = FastAPI(
@@ -83,6 +83,7 @@ app.include_router(simulation.router)
 app.include_router(analysis.router)
 app.include_router(indicators.router)
 app.include_router(chat.router)
+app.include_router(news.router)
 
 
 # ---------------------------------------------------------------------------

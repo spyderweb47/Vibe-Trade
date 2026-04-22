@@ -104,6 +104,54 @@ export async function listSkills(): Promise<SkillMetadata[]> {
   return request('/skills');
 }
 
+/* ─── News ──────────────────────────────────────────────────────────── */
+
+export interface NewsItem {
+  id: string;
+  source: string;
+  source_feed_url: string;
+  category: string;
+  headline: string;
+  summary: string;
+  url: string;
+  published_at: string;
+  published_unix: number;
+  tickers: string[];
+}
+
+export interface NewsFeedStatus {
+  url: string;
+  source: string;
+  category: string;
+  ok: boolean;
+  item_count: number;
+  error: string | null;
+}
+
+export interface NewsFeedResponse {
+  items: NewsItem[];
+  statuses: NewsFeedStatus[];
+  total_items: number;
+  cached: boolean;
+  fetched_at: string;
+  categories: string[];
+}
+
+export async function fetchNews(params: {
+  category?: string;
+  limit?: number;
+  source?: string;
+  nocache?: boolean;
+} = {}): Promise<NewsFeedResponse> {
+  const q = new URLSearchParams();
+  if (params.category) q.set("category", params.category);
+  if (params.limit) q.set("limit", String(params.limit));
+  if (params.source) q.set("source", params.source);
+  if (params.nocache) q.set("nocache", "true");
+  const qs = q.toString();
+  return request(`/news/rss${qs ? `?${qs}` : ""}`);
+}
+
 export interface ToolDef {
   id: string;
   name: string;
