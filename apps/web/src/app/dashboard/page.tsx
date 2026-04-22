@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import GridLayout, { type Layout } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
-import { TopBar } from "@/components/TopBar";
+import { AppShell } from "@/components/AppShell";
 import { WIDGET_CATALOG, getWidgetDef, type WidgetDef } from "@/components/dashboard/widgets";
 
 /**
@@ -212,9 +212,7 @@ export default function DashboardPage() {
   }, [state.widgets]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: "var(--bg)" }}>
-      <TopBar />
-
+    <AppShell>
       {/* Command-line header */}
       <div className="cmd-line shrink-0">
         <span style={{ color: "var(--accent)" }}>DASH</span>
@@ -334,7 +332,7 @@ export default function DashboardPage() {
       {showGallery && (
         <WidgetGallery onPick={addWidget} onClose={() => setShowGallery(false)} />
       )}
-    </div>
+    </AppShell>
   );
 }
 

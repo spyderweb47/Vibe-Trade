@@ -1,7 +1,52 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useStore } from "@/store/useStore";
+
+// Primary navigation — Dashboard first, then Canvas, then News, per
+// product direction. Pages share the same shell (AppShell) so navigating
+// is just a route change; Zustand state persists across all three.
+const NAV_ITEMS: Array<{ href: string; label: string; mnemonic: string; icon: React.ReactNode }> = [
+  {
+    href: "/dashboard",
+    label: "Dashboard",
+    mnemonic: "DASH",
+    icon: (
+      <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <rect x="3" y="3" width="7" height="9" />
+        <rect x="14" y="3" width="7" height="5" />
+        <rect x="14" y="12" width="7" height="9" />
+        <rect x="3" y="16" width="7" height="5" />
+      </svg>
+    ),
+  },
+  {
+    href: "/",
+    label: "Canvas",
+    mnemonic: "CNVS",
+    icon: (
+      <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <path d="M3 3h18v18H3z" />
+        <path d="M3 15l5-5 4 4 8-8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    href: "/news",
+    label: "News",
+    mnemonic: "NEWS",
+    icon: (
+      <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <path d="M4 4h16v14H4z" />
+        <line x1="8" y1="8" x2="16" y2="8" />
+        <line x1="8" y1="12" x2="16" y2="12" />
+        <line x1="8" y1="16" x2="12" y2="16" />
+      </svg>
+    ),
+  },
+];
 
 /* ── Themed confirmation dialog ─────────────────────────────────────── */
 function ConfirmDialog({
@@ -107,6 +152,9 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
   const appMode = useStore((s) => s.appMode);
   const setAppMode = useStore((s) => s.setAppMode);
   const loadingConversationIds = useStore((s) => s.loadingConversationIds);
+  const pathname = usePathname();
+  const isActiveRoute = (href: string) =>
+    href === "/" ? pathname === "/" : pathname === href || pathname?.startsWith(href + "/");
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -116,23 +164,43 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
   if (collapsed) {
     return (
       <div
-        className="flex flex-col items-center py-2 shrink-0 h-full"
+        className="flex flex-col items-center py-2 shrink-0 h-full gap-1"
         style={{ width: 44, background: "var(--surface)", borderRight: "1px solid var(--border)" }}
       >
         <button
           onClick={onToggle}
-          className="flex h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-[var(--surface-2)]"
+          className="flex h-8 w-8 items-center justify-center transition-colors hover:bg-[var(--surface-2)]"
           title="Show sidebar"
           style={{ color: "var(--text-tertiary)" }}
         >
           <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <rect x="3" y="4" width="18" height="16" />
             <line x1="9" y1="4" x2="9" y2="20" />
           </svg>
         </button>
+        {/* Collapsed nav — icon-only */}
+        <div className="mt-1 mb-1 w-8" style={{ borderTop: "1px solid var(--border-subtle)" }} />
+        {NAV_ITEMS.map((item) => {
+          const active = isActiveRoute(item.href);
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className="flex h-8 w-8 items-center justify-center transition-colors hover:bg-[var(--surface-2)]"
+              title={item.label}
+              style={{
+                color: active ? "var(--accent)" : "var(--text-tertiary)",
+                borderLeft: active ? "2px solid var(--accent)" : "2px solid transparent",
+              }}
+            >
+              {item.icon}
+            </Link>
+          );
+        })}
+        <div className="mt-1 mb-1 w-8" style={{ borderTop: "1px solid var(--border-subtle)" }} />
         <button
           onClick={() => createConversation()}
-          className="mt-2 flex h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-[var(--surface-2)]"
+          className="flex h-8 w-8 items-center justify-center transition-colors hover:bg-[var(--surface-2)]"
           title="New chat"
           style={{ color: "var(--accent)" }}
         >
@@ -174,15 +242,53 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
         </button>
       </div>
 
+      {/* Primary navigation — active route shows amber stripe + text */}
+      <div className="px-2 pt-2 pb-1 shrink-0">
+        <div
+          className="px-2 pt-1 pb-1.5 font-bold uppercase tracking-wider"
+          style={{ color: "var(--text-muted)", fontSize: "9px" }}
+        >
+          Navigation
+        </div>
+        <nav className="flex flex-col">
+          {NAV_ITEMS.map((item) => {
+            const active = isActiveRoute(item.href);
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className="flex items-center gap-2 px-2 py-1.5 transition-colors hover:bg-[var(--surface-2)]"
+                style={{
+                  color: active ? "var(--accent)" : "var(--text-secondary)",
+                  background: active ? "var(--surface-2)" : "transparent",
+                  borderLeft: active ? "2px solid var(--accent)" : "2px solid transparent",
+                  fontSize: "11px",
+                }}
+              >
+                <span className="shrink-0">{item.icon}</span>
+                <span className="flex-1 font-semibold uppercase tracking-wider">{item.label}</span>
+                <span
+                  className="font-mono tabular-nums"
+                  style={{ color: active ? "var(--accent)" : "var(--text-muted)", fontSize: "9px" }}
+                >
+                  {item.mnemonic}
+                </span>
+              </Link>
+            );
+          })}
+        </nav>
+      </div>
+
       {/* New chat */}
-      <div className="px-3 pt-3 pb-1.5 shrink-0">
+      <div className="px-3 pt-2 pb-1.5 shrink-0" style={{ borderTop: "1px solid var(--border-subtle)" }}>
         <button
           onClick={() => { setAppMode("building" as never); createConversation(); }}
-          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-semibold transition-colors hover:bg-[var(--surface)]"
+          className="flex w-full items-center gap-2 px-3 py-2 font-semibold transition-colors hover:bg-[var(--surface)]"
           style={{
             background: "var(--surface-2)",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
+            fontSize: "11px",
           }}
         >
           <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="var(--accent)" strokeWidth={2.5}>

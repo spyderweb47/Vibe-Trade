@@ -16,7 +16,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "@/store/useStore";
-import { fetchNews, type NewsItem } from "@/lib/api";
+import { fetchNews, fetchMarketData, type NewsItem, type FetchedDataset } from "@/lib/api";
 
 /* ─── Types ─────────────────────────────────────────────────────────── */
 
@@ -75,26 +75,87 @@ function EmptyMsg({ msg }: { msg: string }) {
   );
 }
 
-/* ─── 1. Stock Quote — reads active dataset from store ─────────────── */
+/* ─── Shared quote-fetch hook ───────────────────────────────────────── */
+// Each market-data widget can call useQuote(symbol) and get back
+// {loading, error, bars, dataset} — one fetch per symbol via the
+// backend /fetch-data endpoint, cached in module state so re-renders
+// don't re-fetch. Refreshes every 5 min.
 
-function StockQuoteWidget() {
+interface QuoteState {
+  loading: boolean;
+  error: string | null;
+  data: FetchedDataset | null;
+}
+
+const _quoteCache = new Map<string, { ts: number; data: FetchedDataset }>();
+const QUOTE_TTL_MS = 5 * 60_000;
+
+function useQuote(symbol: string | null | undefined): QuoteState {
+  const [state, setState] = useState<QuoteState>({
+    loading: !!symbol,
+    error: null,
+    data: null,
+  });
+
+  useEffect(() => {
+    if (!symbol) {
+      setState({ loading: false, error: null, data: null });
+      return;
+    }
+    let cancelled = false;
+
+    const cached = _quoteCache.get(symbol);
+    if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
+      setState({ loading: false, error: null, data: cached.data });
+      return;
+    }
+
+    setState({ loading: true, error: null, data: null });
+    fetchMarketData({ symbol, interval: "1d", limit: 2 })
+      .then((ds) => {
+        if (cancelled) return;
+        _quoteCache.set(symbol, { ts: Date.now(), data: ds });
+        setState({ loading: false, error: null, data: ds });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setState({
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          data: null,
+        });
+      });
+    return () => { cancelled = true; };
+  }, [symbol]);
+
+  return state;
+}
+
+/* ─── 1. Stock Quote — self-fetches by configured symbol ───────────── */
+
+function StockQuoteWidget({ config }: { config: Record<string, unknown> }) {
+  // Symbol resolution:
+  //   1. Configured symbol (from widget config modal — future)
+  //   2. Active Canvas dataset's symbol
+  //   3. Fallback to AAPL so the widget has something useful on first load
   const datasets = useStore((s) => s.datasets);
   const activeDatasetId = useStore((s) => s.activeDataset);
-  const datasetChartData = useStore((s) => s.datasetChartData);
+  const activeDs = datasets.find((d) => d.id === activeDatasetId);
+  const configSymbol = typeof config?.symbol === "string" ? config.symbol : null;
+  const activeSymbol = activeDs?.metadata?.symbol ? String(activeDs.metadata.symbol) : null;
+  const symbol = configSymbol || activeSymbol || "AAPL";
 
-  const ds = datasets.find((d) => d.id === activeDatasetId);
-  const bars = (activeDatasetId && datasetChartData[activeDatasetId]) || [];
-  const lastBar = bars[bars.length - 1];
-  const prevBar = bars[bars.length - 2];
+  const { loading, error, data } = useQuote(symbol);
 
-  if (!ds || !lastBar) {
-    return (
-      <WidgetShell>
-        <EmptyMsg msg="Load a dataset on the Canvas first" />
-      </WidgetShell>
-    );
+  if (loading) return <WidgetShell><Loading /></WidgetShell>;
+  if (error) return <WidgetShell><ErrorMsg msg={error} /></WidgetShell>;
+  if (!data || !data.bars || data.bars.length === 0) {
+    return <WidgetShell><EmptyMsg msg={`No data for ${symbol}`} /></WidgetShell>;
   }
 
+  const bars = data.bars;
+  const lastBar = bars[bars.length - 1];
+  const prevBar = bars[bars.length - 2];
   const change = prevBar ? lastBar.close - prevBar.close : 0;
   const changePct = prevBar && prevBar.close ? (change / prevBar.close) * 100 : 0;
   const up = change >= 0;
@@ -104,21 +165,21 @@ function StockQuoteWidget() {
       <div className="flex flex-1 flex-col justify-center px-3 py-2">
         <div className="flex items-baseline gap-2">
           <span className="font-bold uppercase" style={{ color: "var(--accent)", fontSize: "11px" }}>
-            {ds.metadata?.symbol || ds.name}
+            {data.symbol || symbol}
           </span>
           <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>
-            {bars.length} bars
+            {data.interval} · {bars.length} bars
           </span>
         </div>
         <div
           className="mt-1 font-bold tabular-nums"
-          style={{ color: "var(--text-primary)", fontSize: "24px" }}
+          style={{ color: "var(--text-primary)", fontSize: "22px" }}
         >
           {lastBar.close.toFixed(2)}
         </div>
         <div className="mt-1 flex items-center gap-2 tabular-nums" style={{ fontSize: "11px" }}>
           <span style={{ color: up ? "var(--up)" : "var(--down)" }}>
-            {up ? "▲" : "▼"} {Math.abs(change).toFixed(2)}
+            {up ? "+" : ""}{change.toFixed(2)}
           </span>
           <span style={{ color: up ? "var(--up)" : "var(--down)" }}>
             {up ? "+" : ""}{changePct.toFixed(2)}%
@@ -321,19 +382,62 @@ function NewsWidget({ config }: { config: Record<string, unknown> }) {
   );
 }
 
-/* ─── 4. Indices — quick snapshot of major indices ─────────────────── */
-// Phase 2.3: Uses the Canvas's currently-loaded datasets as a proxy for
-// "indices the user cares about". A real backend /indices endpoint is
-// a future add-on — for now we surface whatever's on the chart.
+/* ─── 4. Indices — self-fetching quote strip ───────────────────────── */
+// Fetches a list of symbols directly via /fetch-data, with a sensible
+// default set of major instruments so the widget is useful on first
+// render with no Canvas data loaded.
 
-function IndicesWidget() {
-  const datasets = useStore((s) => s.datasets);
-  const datasetChartData = useStore((s) => s.datasetChartData);
+// Mix of major US equity indices, gold/oil, and top crypto. Uses
+// yfinance-compatible symbols because that's the default backend
+// source in /fetch-data.
+const DEFAULT_INDICES = ["^GSPC", "^IXIC", "^DJI", "GC=F", "CL=F", "BTC-USD", "ETH-USD"];
 
-  if (datasets.length === 0) {
+function IndicesWidget({ config }: { config: Record<string, unknown> }) {
+  const symbols = (config?.symbols as string[] | undefined) ?? DEFAULT_INDICES;
+  const [rows, setRows] = useState<Array<{ symbol: string; data: FetchedDataset | null; error: string | null }>>(
+    symbols.map((s) => ({ symbol: s, data: null, error: null }))
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    // Fire all fetches in parallel. Use the module-level cache so
+    // re-renders or navigations don't re-fetch.
+    Promise.all(
+      symbols.map(async (sym) => {
+        const cached = _quoteCache.get(sym);
+        if (cached && Date.now() - cached.ts < QUOTE_TTL_MS) {
+          return { symbol: sym, data: cached.data, error: null };
+        }
+        try {
+          const ds = await fetchMarketData({ symbol: sym, interval: "1d", limit: 2 });
+          _quoteCache.set(sym, { ts: Date.now(), data: ds });
+          return { symbol: sym, data: ds, error: null };
+        } catch (err) {
+          return {
+            symbol: sym,
+            data: null,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })
+    ).then((results) => {
+      if (!cancelled) setRows(results);
+    });
+
+    return () => { cancelled = true; };
+  }, [symbols]);
+
+  const anyLoaded = rows.some((r) => r.data);
+  const allErrored = rows.every((r) => r.error);
+
+  if (!anyLoaded && !allErrored) {
+    return <WidgetShell><Loading /></WidgetShell>;
+  }
+  if (allErrored) {
     return (
       <WidgetShell>
-        <EmptyMsg msg="No datasets loaded — fetch some on the Canvas" />
+        <ErrorMsg msg={`All ${rows.length} fetches failed. Check backend /fetch-data.`} />
       </WidgetShell>
     );
   }
@@ -341,36 +445,61 @@ function IndicesWidget() {
   return (
     <WidgetShell>
       <ul className="flex-1 overflow-y-auto">
-        {datasets.map((ds) => {
-          const bars = datasetChartData[ds.id] || [];
+        {rows.map(({ symbol, data, error }) => {
+          if (error) {
+            return (
+              <li
+                key={symbol}
+                className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
+                style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
+              >
+                <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
+                  {symbol}
+                </span>
+                <span className="col-span-8 text-right uppercase" style={{ color: "var(--down)", fontSize: "9px" }}>
+                  FETCH ERROR
+                </span>
+              </li>
+            );
+          }
+          if (!data || !data.bars || data.bars.length === 0) {
+            return (
+              <li
+                key={symbol}
+                className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
+                style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
+              >
+                <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
+                  {symbol}
+                </span>
+                <span className="col-span-8 text-right uppercase" style={{ color: "var(--text-muted)", fontSize: "9px" }}>
+                  loading…
+                </span>
+              </li>
+            );
+          }
+          const bars = data.bars;
           const last = bars[bars.length - 1];
           const prev = bars[bars.length - 2];
-          if (!last) return null;
           const change = prev ? last.close - prev.close : 0;
           const changePct = prev && prev.close ? (change / prev.close) * 100 : 0;
           const up = change >= 0;
           return (
             <li
-              key={ds.id}
+              key={symbol}
               className="grid grid-cols-12 items-center gap-1 px-2 py-1 tabular-nums"
               style={{ borderBottom: "1px solid var(--border-subtle)", fontSize: "10px" }}
             >
               <span className="col-span-4 truncate font-bold uppercase" style={{ color: "var(--text-primary)" }}>
-                {String(ds.metadata?.symbol || ds.name)}
+                {symbol}
               </span>
               <span className="col-span-3 text-right" style={{ color: "var(--text-secondary)" }}>
                 {last.close.toFixed(2)}
               </span>
-              <span
-                className="col-span-2 text-right"
-                style={{ color: up ? "var(--up)" : "var(--down)" }}
-              >
+              <span className="col-span-2 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
                 {up ? "+" : ""}{change.toFixed(2)}
               </span>
-              <span
-                className="col-span-3 text-right"
-                style={{ color: up ? "var(--up)" : "var(--down)" }}
-              >
+              <span className="col-span-3 text-right" style={{ color: up ? "var(--up)" : "var(--down)" }}>
                 {up ? "+" : ""}{changePct.toFixed(2)}%
               </span>
             </li>

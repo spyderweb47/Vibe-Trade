@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useMemo, useEffect, useCallback } from "react";
-import { TopBar } from "@/components/TopBar";
+import { AppShell } from "@/components/AppShell";
 import { fetchNews, type NewsItem, type NewsFeedStatus } from "@/lib/api";
 
 /**
@@ -126,9 +126,7 @@ export default function NewsPage() {
   }, [items]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: "var(--bg)" }}>
-      <TopBar />
-
+    <AppShell>
       {/* Command-line header */}
       <div className="cmd-line shrink-0">
         <span style={{ color: "var(--accent)" }}>NEWS</span>
@@ -455,6 +453,6 @@ export default function NewsPage() {
         <span style={{ color: "var(--text-muted)" }}>·</span>
         <span>Auto-refresh 60s · 5min server cache</span>
       </div>
-    </div>
+    </AppShell>
   );
 }
