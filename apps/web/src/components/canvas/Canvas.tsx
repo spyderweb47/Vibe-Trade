@@ -133,12 +133,18 @@ export function Canvas() {
 
     const onWheelNative = (e: WheelEvent) => {
       // Scope gate — if the wheel target is inside any floating
-      // window, the window handles the event (chart scrolls its
-      // time axis, article body scrolls, list scrolls). We do
-      // nothing — no preventDefault, no zoom.
+      // window (windowed Rnd OR portalled expanded-mode overlay),
+      // the window handles the event (chart scrolls its time axis,
+      // article body scrolls, list scrolls). We do nothing — no
+      // preventDefault, no zoom.
+      //
+      // Two things identify "inside a window":
+      //   1. .react-draggable ancestor → windowed Rnd wrapper
+      //   2. Descendant of the overlay DOM node → expanded portal
       const targetEl = e.target as HTMLElement | null;
-      if (targetEl && targetEl.closest(".react-draggable")) {
-        return;
+      if (targetEl) {
+        if (targetEl.closest(".react-draggable")) return;
+        if (overlayRef.current && overlayRef.current.contains(targetEl)) return;
       }
 
       // Empty canvas — zoom at cursor. preventDefault stops browser-
@@ -216,12 +222,15 @@ export function Canvas() {
     const isRight = e.button === 2;
 
     // For a left-click, we only pan if the target is the canvas
-    // background (or the world div) — NOT any window descendant.
-    // `closest` returns non-null for anything inside a window.
+    // background — NOT any window descendant (windowed or expanded).
+    //
+    //   .react-draggable ancestor          → windowed Rnd
+    //   inside overlayRef.current          → expanded portal
     const targetEl = e.target as HTMLElement;
     const overWindow =
       targetEl.closest(".react-draggable") ||
-      targetEl.closest(".chart-window-drag-handle");
+      targetEl.closest(".chart-window-drag-handle") ||
+      (overlayRef.current && overlayRef.current.contains(targetEl));
 
     const shouldPan =
       spaceDown ||
