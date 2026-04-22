@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useStore } from "@/store/useStore";
 
 interface TopBarProps {
@@ -55,6 +57,15 @@ function useGitHubStars(): number | null {
   return stars;
 }
 
+// Top-level navigation — Bloomberg function-button style. Active
+// route gets the amber bar underneath. Each entry points to a route
+// created as a separate Next.js App Router page at apps/web/src/app/.
+const NAV_ITEMS: Array<{ href: string; label: string; mnemonic: string }> = [
+  { href: "/",          label: "Canvas",    mnemonic: "CNVS" },
+  { href: "/news",      label: "News",      mnemonic: "NEWS" },
+  { href: "/dashboard", label: "Dashboard", mnemonic: "DASH" },
+];
+
 export function TopBar({ onToggleSidebar, sidebarCollapsed }: TopBarProps) {
   const darkMode = useStore((s) => s.darkMode);
   const toggleDarkMode = useStore((s) => s.toggleDarkMode);
@@ -62,6 +73,7 @@ export function TopBar({ onToggleSidebar, sidebarCollapsed }: TopBarProps) {
   const conversations = useStore((s) => s.conversations);
   const activeConversation = conversations.find((c) => c.id === activeConversationId);
   const stars = useGitHubStars();
+  const pathname = usePathname();
 
   // Bloomberg Terminal top strip — amber "VIBE TRADE" mnemonic on the
   // left (the terminal's brand chrome position), session title in the
@@ -76,6 +88,38 @@ export function TopBar({ onToggleSidebar, sidebarCollapsed }: TopBarProps) {
       <span className="shrink-0 font-bold" style={{ color: "var(--accent)" }}>
         VIBE TRADE
       </span>
+      <span className="shrink-0" style={{ color: "var(--text-muted)" }}>·</span>
+
+      {/* Page nav — Bloomberg function-button style. Active route gets
+          an amber underline; others are text-tertiary and brighten on
+          hover. Exact-match for "/" to avoid both "/" and "/news"
+          lighting up simultaneously. */}
+      <nav className="flex items-center shrink-0">
+        {NAV_ITEMS.map((item) => {
+          const isActive = item.href === "/"
+            ? pathname === "/"
+            : pathname === item.href || pathname?.startsWith(item.href + "/");
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className="flex items-center gap-1 px-2 h-7 font-semibold transition-colors"
+              style={{
+                color: isActive ? "var(--accent)" : "var(--text-tertiary)",
+                borderBottom: isActive ? "2px solid var(--accent)" : "2px solid transparent",
+                fontSize: "10px",
+              }}
+              title={`Go to ${item.label}`}
+            >
+              <span>{item.mnemonic}</span>
+              <span style={{ color: isActive ? "var(--accent)" : "var(--text-muted)", fontSize: "8px" }}>
+                &lt;GO&gt;
+              </span>
+            </Link>
+          );
+        })}
+      </nav>
+
       <span className="shrink-0" style={{ color: "var(--text-muted)" }}>·</span>
 
       {/* Active session title */}
