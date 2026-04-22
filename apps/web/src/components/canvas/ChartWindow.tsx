@@ -166,31 +166,99 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
     || ds?.name
     || (kind === "chart" ? "Empty chart" : "Window");
 
-  // ─── EXPANDED MODE ────────────────────────────────────────────────
-  // Fill the Canvas area with fixed absolute positioning, drop the rnd
-  // wrapper entirely so the window can't be dragged or resized while
-  // expanded. Backdrop dims other windows underneath.
-  if (isExpanded) {
-    return (
-      <>
-        {/* Dim backdrop — clicking collapses back to windowed mode */}
+  // ─── Single render path for both windowed + expanded ──────────────
+  // Previously the expanded state rendered a DIFFERENT tree (no Rnd
+  // wrapper) which caused React to unmount and remount the Chart
+  // component. Lightweight-charts primitives attached to the old
+  // chart then fired their async updates against a disposed
+  // container, throwing an unhandled promise rejection that crashed
+  // the page.
+  //
+  // Now we always render the Rnd wrapper and just change its size +
+  // position + drag/resize capabilities when expanded. The Chart
+  // component stays mounted; only its container resizes.
+  //
+  // Expand compensates for canvas zoom: size is divided by
+  // canvasScale so the rendered window fills the viewport
+  // regardless of current zoom level (Rnd's `size` is in world
+  // coords, then the parent's CSS transform scales it).
+  const rndSize = isExpanded
+    ? {
+        width: canvasBounds.width / canvasScale - 16,
+        height: canvasBounds.height / canvasScale - 16,
+      }
+    : { width: effectiveWidth, height: effectiveHeight };
+
+  // Expanded position is the top-left of the viewport in world coords,
+  // computed by inverting the canvas transform. Safe fallback to (0,0).
+  const rndPosition = isExpanded
+    ? {
+        x: 8 / canvasScale,
+        y: 8 / canvasScale,
+      }
+    : { x: w.x, y: w.y };
+
+  return (
+    <>
+      {/* Dim backdrop when expanded — clicking collapses. Sits inside
+          the world div, so it covers world coords only (sidebars /
+          toolbar stay visible as intended). */}
+      {isExpanded && (
         <div
           onClick={() => setExpandedWindowId(null)}
-          className="absolute inset-0 z-[90]"
-          style={{ background: "rgba(0,0,0,0.6)" }}
+          style={{
+            position: "absolute",
+            left: `${-1000 / canvasScale}px`,
+            top: `${-1000 / canvasScale}px`,
+            width: `${(canvasBounds.width + 2000) / canvasScale}px`,
+            height: `${(canvasBounds.height + 2000) / canvasScale}px`,
+            background: "rgba(0,0,0,0.6)",
+            zIndex: 90,
+          }}
         />
+      )}
+      <Rnd
+        size={rndSize}
+        position={rndPosition}
+        minWidth={320}
+        minHeight={220}
+        scale={canvasScale}
+        dragHandleClassName="chart-window-drag-handle"
+        // When expanded, drag + resize are locked. The window is
+        // pinned to fill the canvas and can only be closed or
+        // collapsed via the title-bar buttons.
+        disableDragging={isExpanded}
+        enableResizing={
+          isExpanded
+            ? false
+            : {
+                top: true, right: true, bottom: true, left: true,
+                topRight: true, bottomRight: true, bottomLeft: true, topLeft: true,
+              }
+        }
+        onDrag={onDrag}
+        onDragStop={onDragStop}
+        onResize={onResize}
+        onResizeStop={onResizeStop}
+        onMouseDown={onFocus}
+        style={{ zIndex: isExpanded ? 91 : w.zIndex }}
+      >
         <div
-          className="absolute inset-2 z-[91] flex flex-col overflow-hidden"
+          className="flex h-full w-full flex-col overflow-hidden"
           style={{
             background: "var(--surface)",
-            border: "1px solid var(--accent)",
-            boxShadow: "0 12px 40px rgba(0, 0, 0, 0.5)",
+            border: `1px solid ${isExpanded ? "var(--accent)" : "var(--border)"}`,
+            boxShadow: isExpanded
+              ? "0 12px 40px rgba(0, 0, 0, 0.5)"
+              : focused
+                ? "0 6px 18px rgba(0, 0, 0, 0.30)"
+                : "0 2px 8px rgba(0, 0, 0, 0.15)",
           }}
         >
           <WindowTitleBar
             title={title}
-            focused
-            expanded
+            focused={isExpanded ? true : focused}
+            expanded={isExpanded}
             onClose={onClose}
             onToggleExpand={onToggleExpand}
             subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
@@ -199,57 +267,8 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
             <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
           </div>
         </div>
-      </>
-    );
-  }
-
-  // ─── WINDOWED MODE ────────────────────────────────────────────────
-  return (
-    <Rnd
-      size={{ width: effectiveWidth, height: effectiveHeight }}
-      position={{ x: w.x, y: w.y }}
-      minWidth={320}
-      minHeight={220}
-      // No bounds="parent" — the parent world is zoomed/panned so
-      // clamping to its edges gives wrong results under non-identity
-      // transforms. Let windows move freely; zoom-to-fit brings them
-      // back into view if they drift off-screen.
-      scale={canvasScale}
-      dragHandleClassName="chart-window-drag-handle"
-      onDrag={onDrag}
-      onDragStop={onDragStop}
-      onResize={onResize}
-      onResizeStop={onResizeStop}
-      onMouseDown={onFocus}
-      style={{ zIndex: w.zIndex }}
-      enableResizing={{
-        top: true, right: true, bottom: true, left: true,
-        topRight: true, bottomRight: true, bottomLeft: true, topLeft: true,
-      }}
-    >
-      <div
-        className="flex h-full w-full flex-col overflow-hidden"
-        style={{
-          background: "var(--surface)",
-          border: "1px solid var(--border)",
-          boxShadow: focused
-            ? "0 6px 18px rgba(0, 0, 0, 0.30)"
-            : "0 2px 8px rgba(0, 0, 0, 0.15)",
-        }}
-      >
-        <WindowTitleBar
-          title={title}
-          focused={focused}
-          expanded={false}
-          onClose={onClose}
-          onToggleExpand={onToggleExpand}
-          subtitle={kind === "chart" ? subtitleForChart(ds, data) : undefined}
-        />
-        <div className="flex-1 min-h-0 relative overflow-hidden">
-          <WindowBody kind={kind} w={w} data={data} patternMatches={patternMatches} appMode={appMode} />
-        </div>
-      </div>
-    </Rnd>
+      </Rnd>
+    </>
   );
 }
 
