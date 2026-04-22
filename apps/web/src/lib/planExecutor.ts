@@ -21,7 +21,7 @@
  * plan completes, the box auto-collapses to a summary chip.
  */
 
-import { sendChat, type PlanStep, fixScript } from "@/lib/api";
+import { sendChat, getChatProgress, type PlanStep, fixScript } from "@/lib/api";
 import { executePatternScript } from "@/lib/scriptExecutor";
 import { executeStrategy } from "@/lib/strategyExecutor";
 import { useStore } from "@/store/useStore";
@@ -327,7 +327,17 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
     // Per-step context = accumulated + the planner's per-step overrides
     const stepContext = { ...accumulatedContext, ...(step.context || {}) };
 
-    // Start sub-step ticker for known long-running skills
+    // Generate a unique request_id per step so the backend can
+    // publish stage-by-stage progress to /chat/progress/:id.
+    const requestId =
+      (typeof crypto !== "undefined" && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    // Start sub-step ticker for known long-running skills. The
+    // ticker itself is the FALLBACK visual for skills that don't
+    // publish real progress — once the poll starts returning real
+    // events, they override the fake ticker's state.
     const subPlan = SKILL_SUB_PLANS[step.skill];
     let subStepTimer: ReturnType<typeof setTimeout> | null = null;
     if (subPlan) {
@@ -335,7 +345,7 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
       subs[0] = { ...subs[0], status: "running" };
       patchStep(i, { subSteps: subs });
 
-      // Tick through sub-steps on estimated timers
+      // Tick through sub-steps on estimated timers (fallback)
       let subIdx = 0;
       const tickNext = () => {
         subIdx++;
@@ -350,10 +360,49 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
       subStepTimer = setTimeout(tickNext, subPlan[0].durationMs);
     }
 
-    try {
-      const result = await sendChat(step.message, step.skill, stepContext);
+    // Live progress poller — runs in parallel with the main sendChat
+    // promise. Every 1.5s it fetches /chat/progress/:id and updates
+    // the trace step's message with the current stage + detail. When
+    // the main request resolves, the interval is cleared.
+    //
+    // If the skill doesn't publish progress (found=false), this loop
+    // silently does nothing and the fake-ticker above stays in
+    // charge of the UI.
+    let lastStageSeen = "";
+    const pollId = setInterval(() => {
+      getChatProgress(requestId).then((p) => {
+        if (!p.found || p.finished) return;
+        // Update the current step's message with live stage info.
+        // Also fire a tiny "rationale" bump so the trace redraws and
+        // the user sees the counter change.
+        if (p.current_stage && p.current_stage !== lastStageSeen) {
+          lastStageSeen = p.current_stage;
+          patchStep(i, {
+            message: p.current_detail || step.message,
+            rationale: p.pct != null
+              ? `${Math.round(p.pct * 100)}% · ${Math.round(p.elapsed_seconds)}s elapsed`
+              : `${Math.round(p.elapsed_seconds)}s elapsed`,
+          });
+        } else if (p.current_detail) {
+          // Same stage, different detail line — update the elapsed
+          // counter so it ticks visibly.
+          patchStep(i, {
+            rationale: p.pct != null
+              ? `${Math.round(p.pct * 100)}% · ${Math.round(p.elapsed_seconds)}s elapsed`
+              : `${Math.round(p.elapsed_seconds)}s elapsed`,
+          });
+        }
+      }).catch(() => {
+        // 404 or network error — swallow. Progress is best-effort;
+        // the main sendChat still drives the final state.
+      });
+    }, 1500);
 
-      // Clear sub-step timer and mark all done
+    try {
+      const result = await sendChat(step.message, step.skill, stepContext, requestId);
+
+      // Clear both the fake ticker and the real progress poller
+      clearInterval(pollId);
       if (subStepTimer) clearTimeout(subStepTimer);
       if (subPlan) {
         const allDone = subPlan.map((s) => ({ label: s.label, status: "done" as const }));
@@ -618,6 +667,7 @@ export async function executePlanInBrowser({ steps, existingTraceId }: ExecutePl
         accumulatedContext.dataset_ids = dsIds;
       }
     } catch (err) {
+      clearInterval(pollId);
       if (subStepTimer) clearTimeout(subStepTimer);
       const msg = err instanceof Error ? err.message : String(err);
       patchStep(i, { status: "failed", error: msg, subSteps: undefined });

@@ -936,7 +936,11 @@ async def _swarm_intelligence_processor(
         )
 
     try:
-        orchestrator = DebateOrchestrator()
+        # Pass request_id through so the orchestrator publishes stage
+        # updates to services.api.progress — drives the live "running
+        # stage X/7..." trace line in the frontend.
+        request_id = context.get("request_id") if isinstance(context, dict) else None
+        orchestrator = DebateOrchestrator(request_id=request_id if isinstance(request_id, str) else None)
         result = await orchestrator.run(
             bars=bars,
             symbol=symbol,

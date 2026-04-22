@@ -14,6 +14,7 @@ from core.agents.llm_client import chat_completion, is_available as llm_availabl
 from core.agents.backtest_agent import BacktestAgent
 from core.agents.vibe_trade_agent import vibe_trade
 from core.agents.api_error_handler import handle_api_error
+from services.api import progress as progress_store
 
 router = APIRouter(tags=["chat"])
 
@@ -23,6 +24,9 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
     mode: str = Field(default="pattern", description="Active skill id: pattern, strategy, backtest, simulation")
     context: dict = Field(default_factory=dict, description="Additional context (dataset_id, script, etc.)")
+    request_id: str = Field(default="", description="Optional uuid — when set, skill progress is "
+                                                     "published to services.api.progress keyed by this id "
+                                                     "and the frontend can poll /chat/progress/{id}.")
 
 
 class ChatResponse(BaseModel):
@@ -61,7 +65,13 @@ async def chat(req: ChatRequest) -> ChatResponse:
     """
     mode = req.mode
     message = req.message
-    context = req.context
+    context = dict(req.context or {})
+    # Thread the client-generated request_id through to processors via
+    # the context dict. Skills that want to publish progress can read
+    # context.request_id and call progress_store.update(request_id, ...).
+    if req.request_id:
+        context["request_id"] = req.request_id
+        progress_store.start(req.request_id, skill=mode)
 
     try:
         if mode == "pattern":
@@ -113,6 +123,70 @@ async def chat(req: ChatRequest) -> ChatResponse:
                            "message": f"Skill failed ({handled.category}) — see chat for details"}},
             ],
         )
+    finally:
+        # Always close out the progress entry — even if the handler
+        # raised. Frontend polling sees `finished: true` on its next
+        # tick and stops.
+        if req.request_id:
+            progress_store.finish(req.request_id)
+
+
+# ─── Progress polling ─────────────────────────────────────────────────────
+
+class ProgressEventOut(BaseModel):
+    """One stage-update event for the frontend."""
+    timestamp: float
+    stage: str
+    detail: str
+    pct: float | None = None
+    eta_seconds: int | None = None
+
+
+class ProgressOut(BaseModel):
+    """Response for GET /chat/progress/{request_id}."""
+    found: bool
+    request_id: str
+    skill: str = ""
+    current_stage: str = ""
+    current_detail: str = ""
+    pct: float | None = None
+    eta_seconds: int | None = None
+    total_stages: int | None = None
+    finished: bool = False
+    elapsed_seconds: float = 0.0
+    events: list[ProgressEventOut] = Field(default_factory=list)
+
+
+@router.get("/chat/progress/{request_id}", response_model=ProgressOut)
+async def get_chat_progress(request_id: str) -> ProgressOut:
+    """Return the current progress snapshot for an in-flight /chat
+    request. Frontend polls this while its POST /chat is pending."""
+    state = progress_store.get(request_id)
+    if state is None:
+        return ProgressOut(found=False, request_id=request_id)
+    import time as _time
+    return ProgressOut(
+        found=True,
+        request_id=request_id,
+        skill=state.skill,
+        current_stage=state.current_stage,
+        current_detail=state.current_detail,
+        pct=state.pct,
+        eta_seconds=state.eta_seconds,
+        total_stages=state.total_stages,
+        finished=state.finished,
+        elapsed_seconds=max(0.0, _time.time() - state.started_at),
+        events=[
+            ProgressEventOut(
+                timestamp=e.timestamp,
+                stage=e.stage,
+                detail=e.detail,
+                pct=e.pct,
+                eta_seconds=e.eta_seconds,
+            )
+            for e in state.events[-50:]  # cap response size — last 50 is plenty
+        ],
+    )
 
 
 PATTERN_ANALYSIS_PROMPT = """You are a trading pattern analyst. The user selected a region on their chart by drawing a single pattern box around it, and the frontend has extracted a mathematical fingerprint of that region.

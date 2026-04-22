@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from core.agents.simulation_agents import (
     AssetClassifier,
@@ -58,7 +58,33 @@ class DebateOrchestrator:
     MAX_ROUNDS = 30
     SPEAKERS_PER_ROUND = 15
 
-    def __init__(self) -> None:
+    # Human-readable stage labels surfaced in the trace UI.
+    STAGE_LABELS: Dict[str, str] = {
+        "start":     "Starting",
+        "stage1":    "Stage 1/7 - Context analysis",
+        "stage1.5":  "Stage 2/7 - Intelligence gathering (web search)",
+        "stage2":    "Stage 3/7 - Persona generation",
+        "stage2.5":  "Stage 4/7 - Iterative agent research",
+        "stage3":    "Stage 5/7 - Multi-round debate",
+        "stage4":    "Stage 6/7 - Cross-examination",
+        "stage5":    "Stage 7/7 - Final report",
+    }
+    TOTAL_STAGES: int = 7
+
+    # Approximate completion % at each stage start — drives the frontend
+    # progress bar without requiring every sub-step to publish.
+    STAGE_PCT: Dict[str, float] = {
+        "start":    0.02,
+        "stage1":   0.08,
+        "stage1.5": 0.20,
+        "stage2":   0.35,
+        "stage2.5": 0.50,
+        "stage3":   0.75,
+        "stage4":   0.90,
+        "stage5":   0.97,
+    }
+
+    def __init__(self, request_id: Optional[str] = None) -> None:
         self.classifier = AssetClassifier()
         self.chart_support = ChartSupportAgent()
         self.context_analyzer = ContextAnalyzer()
@@ -72,12 +98,33 @@ class DebateOrchestrator:
         # (timeouts, errors, partial-failure warnings). Distinct from the
         # chatty _log() progress lines, which stay server-side.
         self.run_events: List[Dict[str, Any]] = []
+        # Optional progress routing — when set, every _log() call also
+        # publishes to services.api.progress keyed by this id so
+        # /chat/progress/{id} has live data for the frontend poll.
+        self._request_id: Optional[str] = request_id
 
     def _log(self, stage: str, msg: str) -> None:
-        """Log pipeline progress with timestamp (server console only)."""
+        """Log pipeline progress with timestamp. Also publishes to the
+        shared progress store when a request_id was provided."""
         import time
         ts = time.strftime("%H:%M:%S")
         print(f"[{ts}] [swarm.{stage}] {msg}", flush=True)
+        if self._request_id:
+            try:
+                from services.api import progress as progress_store
+                label = self.STAGE_LABELS.get(stage, stage)
+                pct = self.STAGE_PCT.get(stage)
+                detail = f"{label} - {msg}" if label and label != stage else msg
+                progress_store.update(
+                    self._request_id,
+                    stage=stage,
+                    detail=detail,
+                    pct=pct,
+                )
+            except Exception:  # noqa: BLE001
+                # Best-effort — never break the orchestrator on a
+                # broken publish.
+                pass
 
     def _event(self, level: str, stage: str, msg: str) -> None:
         """

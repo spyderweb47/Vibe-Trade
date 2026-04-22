@@ -263,12 +263,46 @@ export interface ChatResponse {
 export async function sendChat(
   message: string,
   mode: string,
-  context?: Record<string, unknown>
+  context?: Record<string, unknown>,
+  requestId?: string,
 ): Promise<ChatResponse> {
   return request('/chat', {
     method: 'POST',
-    body: JSON.stringify({ message, mode, context: context || {} }),
+    body: JSON.stringify({
+      message,
+      mode,
+      context: context || {},
+      request_id: requestId || "",
+    }),
   });
+}
+
+/* ─── Progress polling for long-running skills ───────────────────── */
+
+export interface ChatProgressEvent {
+  timestamp: number;
+  stage: string;
+  detail: string;
+  pct: number | null;
+  eta_seconds: number | null;
+}
+
+export interface ChatProgress {
+  found: boolean;
+  request_id: string;
+  skill: string;
+  current_stage: string;
+  current_detail: string;
+  pct: number | null;
+  eta_seconds: number | null;
+  total_stages: number | null;
+  finished: boolean;
+  elapsed_seconds: number;
+  events: ChatProgressEvent[];
+}
+
+export async function getChatProgress(requestId: string): Promise<ChatProgress> {
+  return request(`/chat/progress/${encodeURIComponent(requestId)}`);
 }
 
 // Social simulation debate
