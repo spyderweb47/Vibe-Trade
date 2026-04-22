@@ -348,6 +348,19 @@ export interface ChartWindow {
   zIndex: number;
   /** Optional custom title. Falls back to the dataset's symbol / news source. */
   title?: string;
+
+  /** Other windows this one derived from. Used to render provenance
+   *  wires on the Canvas — e.g. a Pattern skill-output node has
+   *  sources=[chartWindowId] so the UI draws a line from the chart
+   *  to the pattern results. Charts typically have no sources (they
+   *  are roots). News-pinned-from-feed windows also have no sources. */
+  sources?: string[];
+
+  /** Short label shown on the edge going INTO this node, describing
+   *  how the data flowed. E.g. "pattern detect", "predict analysis",
+   *  "historic news". Useful when a skill has many nodes wired from
+   *  one chart — the wire label disambiguates them at a glance. */
+  edgeLabel?: string;
 }
 
 export interface Script {

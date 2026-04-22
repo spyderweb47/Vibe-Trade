@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useStore } from "@/store/useStore";
+import { CanvasEdges } from "./CanvasEdges";
 
 // react-rnd touches `document` at module load, so the ChartWindow must
 // be client-only. next/dynamic with ssr:false is the recommended escape
@@ -74,6 +75,10 @@ export function Canvas() {
       }}
     >
       {!hasWindows && <CanvasEmptyState />}
+
+      {/* Provenance wires — drawn under the windows (SVG has z-index 1,
+          windows use rnd's inline zIndex >= 2 via the store's zTop). */}
+      {hasWindows && <CanvasEdges windows={windows} />}
 
       {hasWindows &&
         windows.map((w) => (

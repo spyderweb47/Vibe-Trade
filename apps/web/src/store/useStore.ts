@@ -110,6 +110,24 @@ function _normaliseSkillIds(ids: Iterable<string>): string[] {
  * setCurrentScript, setBacktestResults, setPatternMatches, setStrategyConfig,
  * setAppMode) so the conversations array always reflects the latest work.
  */
+
+// Map skill-output component ids to short edge labels used by the Canvas
+// wire renderer. Unknown components default to null (no label).
+function _edgeLabelForComponent(componentId: string): string | undefined {
+  const map: Record<string, string> = {
+    PatternContent:     "pattern",
+    HistoricNewsTab:    "historic news",
+    DebateThreadTab:    "debate",
+    PersonalitiesTab:   "personas",
+    DAGGraphTab:        "dag",
+    RunStatsTab:        "run stats",
+    PineScriptPanel:    "pine script",
+    PortfolioAnalysis:  "portfolio",
+    TradeList:          "trades",
+  };
+  return map[componentId];
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function _snapshotLiveStateInto(state: any, activeId: string | null): Conversation[] | null {
   if (!activeId) return null;
@@ -236,13 +254,21 @@ interface AppState {
   /** Spawn a skill-output Canvas window. Used by the tool registry when
    *  a skill completes — replaces the old bottom-panel-tab flow.
    *  Dedupes by componentId so re-running a skill reuses its window
-   *  instead of stacking new ones. Returns the window id. */
+   *  instead of stacking new ones. Returns the window id.
+   *
+   *  `sources` records which other Canvas windows this output was
+   *  derived from (for provenance wires). When omitted, falls back
+   *  to the currently-focused chart window — 90% of skill runs are
+   *  against "the chart the user is looking at" so this auto-wiring
+   *  gives correct results without any backend changes. */
   addSkillWindow: (opts: {
     componentId: string;
     title?: string;
     width?: number;
     height?: number;
     props?: Record<string, unknown>;
+    sources?: string[];
+    edgeLabel?: string;
   }) => string;
 
   /** Which window is currently expanded to Canvas-fill size. null = no
@@ -994,6 +1020,18 @@ export const useStore = create<AppState>((set, get) => ({
       ? crypto.randomUUID()
       : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     set((state) => {
+      // Source resolution — explicit > focused-chart-fallback. We
+      // only auto-wire from CHART windows (skill -> skill chains
+      // aren't common yet and would clutter the provenance graph).
+      let sources = opts.sources;
+      if (!sources || sources.length === 0) {
+        const focusedWin = state.chartWindows.find(
+          (w) => w.id === state.focusedWindowId && (w.kind ?? "chart") === "chart"
+        );
+        sources = focusedWin ? [focusedWin.id] : [];
+      }
+      const edgeLabel = opts.edgeLabel ?? _edgeLabelForComponent(opts.componentId);
+
       // Dedupe by componentId — re-running a skill should reuse its
       // window, not stack N copies. Most components read live state
       // from the store so they refresh automatically.
@@ -1010,6 +1048,10 @@ export const useStore = create<AppState>((set, get) => ({
                   zIndex: zTop,
                   title: opts.title ?? w.title,
                   skillContent: { componentId: opts.componentId, props: opts.props ?? w.skillContent?.props },
+                  // Update sources on re-run so the edges track the
+                  // latest chart the user ran this skill against.
+                  sources: sources.length > 0 ? sources : w.sources,
+                  edgeLabel: edgeLabel ?? w.edgeLabel,
                 }
               : w
           ),
@@ -1032,6 +1074,8 @@ export const useStore = create<AppState>((set, get) => ({
         height: opts.height ?? 480,
         zIndex: zTop,
         title: opts.title,
+        sources,
+        edgeLabel,
       };
       return {
         chartWindows: [...state.chartWindows, newWindow],
