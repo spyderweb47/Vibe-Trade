@@ -328,40 +328,55 @@ const executors: Record<string, ToolExecutor> = {
     };
 
     // Route check — if the user switched conversations while the
-    // /chat request was in flight, the chart needs to land in the
+    // /chat request was in flight, the chart should land in the
     // ORIGINATING conversation, not the currently-active one.
-    // Otherwise the user's mental model breaks: they asked for AAPL
-    // on session 1, switched to session 2 to keep working, and
-    // suddenly session 2 has an AAPL chart it didn't ask for.
+    //
+    // BUT — bias heavily toward live state. The common case is
+    // origin === active (no switch); routing should only fire when
+    // we're 100% certain the user moved. Any ambiguity (stale
+    // override, deleted conversation, empty ids) → normal path so
+    // the chart always appears somewhere the user can see it.
     const origin = getRequestOrigin();
     const currentActive = useStore.getState().activeConversationId;
-    const switchedMidFlight = origin && origin !== currentActive;
+    const state = useStore.getState();
+    const originStillExists = origin && state.conversations.some((c) => c.id === origin);
 
-    if (switchedMidFlight) {
-      // Origin conversation is no longer active — patch its
-      // persisted snapshot directly. The user sees nothing on their
-      // current screen; when they switch back to the origin, the
-      // chart is there as expected.
+    const shouldRoute =
+      // All three must be non-empty and mutually valid
+      Boolean(origin) &&
+      Boolean(currentActive) &&
+      origin !== currentActive &&
+      originStillExists;
+
+    console.log(
+      `[skill:${ctx.skillId}] data.dataset.add: origin=${origin || "(none)"} ` +
+      `active=${currentActive || "(none)"} route=${shouldRoute}`
+    );
+
+    if (shouldRoute) {
+      // Try the routed path. If it fails for any reason, fall back
+      // to live state so the chart still appears — a wrong-session
+      // chart is better than no chart at all.
       const ok = useStore.getState().addDatasetToConversation(
-        origin,
+        origin!,
         dataset as never,
         ds.bars as never,
         ds.bars as never,
       );
-      if (!ok) {
-        console.warn(
-          `[skill:${ctx.skillId}] origin conversation ${origin} no longer exists — dropping dataset ${id}. ` +
-          `User may have deleted the session before the fetch returned.`
+      if (ok) {
+        console.log(
+          `[skill:${ctx.skillId}] routed ${ds.symbol} dataset to origin conversation ${origin} ` +
+          `(active is ${currentActive}) — chart will appear when user switches back.`
         );
-        return;
+      } else {
+        console.warn(
+          `[skill:${ctx.skillId}] routing to origin conversation ${origin} failed — ` +
+          `falling back to live state.`
+        );
+        useStore.getState().addDataset(dataset as never, ds.bars as never, ds.bars as never);
       }
-      console.log(
-        `[skill:${ctx.skillId}] routed ${ds.symbol} dataset to origin conversation ${origin} ` +
-        `(active is ${currentActive}) — chart will appear when user switches back.`
-      );
     } else {
-      // Normal path — origin matches active (or no origin was set,
-      // e.g. from a non-plan code path). Apply to live state.
+      // Normal path — apply to live state.
       useStore.getState().addDataset(dataset as never, ds.bars as never, ds.bars as never);
     }
 
