@@ -8,6 +8,7 @@ import { setRequestOrigin, clearRequestOrigin } from "@/lib/requestOrigin";
 import { executePatternScript } from "@/lib/scriptExecutor";
 import { runPatternScriptWithAutoFix, runStrategyWithAutoFix } from "@/lib/planExecutor";
 import { executeStrategy } from "@/lib/strategyExecutor";
+import { detectScriptType } from "@/lib/scriptTypeDetector";
 import { StrategyForm } from "./StrategyForm";
 import { TradingPanel } from "./playground/TradingPanel";
 import { SimulationPanel } from "./simulation/SimulationPanel";
@@ -300,6 +301,54 @@ export function RightSidebar() {
 
   const setLastScriptResult = useStore((s) => s.setLastScriptResult);
 
+  /**
+   * Spawn Canvas output windows declared by a skill's `output_tabs`.
+   * Called after a successful run so results appear on the Canvas as
+   * floating nodes wired to the focused chart (instead of only in the
+   * bottom panel). Dedupes through `addSkillWindow` — re-running the
+   * same script type just bumps z-order on the existing windows.
+   *
+   * The store's `loadSkills` has already stripped hidden tabs
+   * (currently pine_script), so iterating output_tabs here never
+   * resurfaces them. Skills without output_tabs are a no-op.
+   */
+  const spawnSkillOutputWindows = (skillId: "pattern" | "strategy") => {
+    const state = useStore.getState();
+    const skill = state.skills.find((s) => s.id === skillId);
+    if (!skill) return;
+    const tabs = skill.output_tabs || [];
+    if (tabs.length === 0) return;
+
+    // Mirror the wiring done by toolRegistry's bottom_panel.activate_tab
+    // handler: every sibling window gets the currently-focused chart
+    // as its source so provenance wires fan out from one node.
+    const focusedChart = state.chartWindows.find(
+      (w) => w.id === state.focusedWindowId && (w.kind ?? "chart") === "chart"
+    );
+    const sources = focusedChart ? [focusedChart.id] : undefined;
+
+    // Lay out sibling tabs in a 2-column grid next to the anchor chart.
+    const anchorX = focusedChart ? focusedChart.x + focusedChart.width + 40 : undefined;
+    const anchorY = focusedChart ? focusedChart.y : undefined;
+    const colStep = 680;
+    const rowStep = 520;
+    const perRow = 2;
+
+    for (let i = 0; i < tabs.length; i++) {
+      const tab = tabs[i];
+      const col = i % perRow;
+      const row = Math.floor(i / perRow);
+      state.addSkillWindow({
+        componentId: tab.component,
+        title: tab.label || tab.id,
+        sources,
+        ...(anchorX != null && anchorY != null
+          ? { x: anchorX + col * colStep, y: anchorY + row * rowStep }
+          : {}),
+      });
+    }
+  };
+
   const handleRun = async () => {
     // Use currentScript state, or fall back to textarea DOM value
     const script = currentScript || (document.querySelector('textarea') as HTMLTextAreaElement)?.value || "";
@@ -342,6 +391,10 @@ export function RightSidebar() {
         setPatternMatches(out.matches);
         setLastScriptResult({ ran: true });
         setRunState(out.matches.length > 0 ? "done" : "idle");
+
+        // Surface results on Canvas — PatternContent window wired to
+        // the focused chart. Dedupes, so re-runs reuse the window.
+        if (out.matches.length > 0) spawnSkillOutputWindows("pattern");
 
         if (out.fixedScript) {
           // Load the auto-fixed script into the editor so the user
@@ -398,6 +451,9 @@ export function RightSidebar() {
 
       setLastScriptResult({ ran: true });
       setRunState(totalMatches > 0 ? "done" : "idle");
+
+      // Surface results on Canvas (multi-chart path).
+      if (totalMatches > 0) spawnSkillOutputWindows("pattern");
 
       // If a fix was applied, update the editor so the user sees the
       // corrected version going forward.
@@ -487,6 +543,9 @@ export function RightSidebar() {
       const result = out.result;
       setBacktestResults(result);
       setRunState("done");
+      // Surface results on Canvas — PortfolioAnalysis + TradeList wired
+      // to the focused chart. Dedupes on re-run.
+      spawnSkillOutputWindows("strategy");
       if (out.fixedScript) {
         setCurrentScript(out.fixedScript);
       }
@@ -578,8 +637,25 @@ export function RightSidebar() {
           {view === "code" && currentScript && (
             <>
               <button
-                onClick={activeMode === "strategy" ? handleBacktest : handleRun}
-                disabled={loading || !activeDataset || runState === "running" || (activeMode === "strategy" && !currentScript)}
+                onClick={() => {
+                  // Auto-detect type from the pasted source so users can
+                  // drop ANY script into the code box and hit Run without
+                  // first switching the chat into the matching mode.
+                  // Fall back to the DOM value for the same-render-frame
+                  // paste case, mirroring handleRun / handleBacktest.
+                  // When detection is uncertain, fall back to activeMode
+                  // to preserve the pre-existing behaviour.
+                  const src = currentScript
+                    || (document.querySelector('textarea') as HTMLTextAreaElement | null)?.value
+                    || "";
+                  const detected = detectScriptType(src);
+                  const dispatch =
+                    detected === "strategy" ? handleBacktest
+                    : detected === "pattern" ? handleRun
+                    : (activeMode === "strategy" ? handleBacktest : handleRun);
+                  void dispatch();
+                }}
+                disabled={loading || !activeDataset || runState === "running" || !currentScript}
                 className="rounded px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider transition-all disabled:opacity-40"
                 style={{
                   background: runState === "running" ? "#f59e0b"

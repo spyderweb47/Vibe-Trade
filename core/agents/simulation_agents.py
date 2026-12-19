@@ -62,7 +62,7 @@ class AssetClassifier:
     def classify(self, dataset_name: str, price_range: tuple, bar_count: int) -> dict:
         user_msg = f"Dataset name: {dataset_name}\nPrice range: ${price_range[0]:.2f} - ${price_range[1]:.2f}\nBars: {bar_count}\n\nDecode the real asset name from this dataset and classify it."
         if not llm_available():
-            return self._mock(symbol, price_range)
+            return self._mock(dataset_name, price_range)
         result = chat_completion_json(
             system_prompt=ASSET_CLASSIFIER_PROMPT,
             user_message=user_msg,
@@ -525,6 +525,765 @@ consensus_direction: BULLISH / BEARISH / NEUTRAL
 confidence: an INTEGER from 0 to 100 representing the percentage of panelist alignment. For example, 72 means 72% of panelists agree on the direction. NEVER use a decimal like 0.72 — use the integer 72.
 
 CRITICAL: All price targets, entry, stop, and target values MUST match the asset's ACTUAL price scale from the market data. If the asset trades at ~$90, targets should be $80-$100 range. If it trades at ~$85,000, targets should be $75,000-$95,000. NEVER use BTC-scale prices for non-BTC assets."""
+
+
+# ---------------------------------------------------------------------------
+# Stage 4.5: Layout Designer
+# ---------------------------------------------------------------------------
+#
+# Why this agent exists
+# ---------------------
+# Different asset classes care about fundamentally different signals.
+# A crypto debate report should lead with tokenomics, protocol upgrades,
+# on-chain flow, and regulatory status. An equity report should lead
+# with earnings, guidance, sector rotation, and macro sensitivity. A
+# commodity report should lead with supply/demand, storage, and
+# geopolitical risk. Rendering every report with the same fixed
+# section order buries the most relevant information behind a wall of
+# generic summary tiles.
+#
+# The LayoutDesigner inspects (asset_info, summary, intel_briefing,
+# cross_exam_results, attached_news) and produces a compact layout
+# spec the frontend renderer + export pipeline both consume. It's
+# intentionally a SMALL, fast LLM call — the heavy lifting already
+# happened in Stages 1-5. This agent only decides ordering + emphasis.
+#
+# Output contract
+# ---------------
+#   {
+#     "sections": [
+#       { "id": "<slot-id>", "title": "<human title>",
+#         "priority": 1..5,
+#         "emphasis": "hero" | "standard" | "compact",
+#         "rationale": "<one sentence why>" },
+#       ...
+#     ],
+#     "layout_rationale": "<one paragraph, shown in export footer>"
+#   }
+#
+# Slot IDs the frontend knows how to render (stable contract — add
+# new ones here AND in the frontend renderer together):
+#   - realtime_price         Current tick + change vs last bar
+#   - consensus              Direction + confidence banner
+#   - trade_plan             Entry / stop / target / position size
+#   - price_targets          Low / mid / high projections
+#   - catalysts              Bull/bear events + timing
+#   - fundamentals           Earnings / tokenomics / supply facts
+#   - macro                  Policy / rates / geopolitics
+#   - attached_news          User-wired articles
+#   - intel_briefing         Web-scraped news + fundamentals
+#   - cross_examination      Agent Q&A
+#   - risk_factors           Threats to the thesis
+#   - dissenting_views       Minority arguments
+#   - convergence_timeline   Sentiment per round
+#   - agent_research_trail   Research queries
+#   - debate_thread          Full chatter
+#
+# The frontend should skip any slot not in the spec; missing slots are
+# a valid signal that the asset-class doesn't need them.
+
+LAYOUT_DESIGNER_PROMPT = """You are a report layout designer. Given a swarm-debate output for a specific asset, decide which sections to show, in what order, and with what visual emphasis.
+
+Rules:
+1. Pick 6-10 sections from the allowed slot list.
+2. Order them most-decision-relevant first. The FIRST section should almost always be `realtime_price` if a realtime quote is present, then `consensus`.
+3. Asset-class bias:
+   - crypto: lead on catalysts / tokenomics / attached_news / macro (for regs)
+   - stock/equity: lead on fundamentals / catalysts / macro / sector
+   - commodity: lead on macro (supply/demand) / geopolitics / catalysts
+   - forex: lead on macro / policy / catalysts
+   - index/etf: lead on macro / consensus / sector
+4. Only include `attached_news` if attached_news_count > 0.
+5. Only include `cross_examination` if cross_exam_count > 0.
+6. Only include `debate_thread` if explicitly requested (low priority default).
+7. `emphasis`: use "hero" for at most 2 sections (realtime_price + consensus usually), "compact" for low-priority / reference, "standard" otherwise.
+
+Allowed slot IDs: realtime_price, consensus, trade_plan, price_targets, catalysts, fundamentals, macro, attached_news, intel_briefing, cross_examination, risk_factors, dissenting_views, convergence_timeline, agent_research_trail, debate_thread.
+
+Return ONLY a JSON object with this shape:
+{
+  "sections": [
+    {"id": "realtime_price", "title": "Current Price", "priority": 1, "emphasis": "hero", "rationale": "pin the live tick above everything else"},
+    ...
+  ],
+  "layout_rationale": "one-paragraph explanation of the ordering choices"
+}"""
+
+
+class LayoutDesigner:
+    """Produces an asset-aware layout spec consumed by the frontend
+    renderer and the PDF export. Never raises — on LLM failure returns
+    a sensible default layout so the pipeline always completes."""
+
+    DEFAULT_SECTIONS = [
+        {"id": "realtime_price",       "title": "Current Price",        "priority": 1, "emphasis": "hero",     "rationale": "live price anchor"},
+        {"id": "consensus",            "title": "Debate Consensus",     "priority": 2, "emphasis": "hero",     "rationale": "headline direction + confidence"},
+        {"id": "trade_plan",           "title": "Trade Plan",           "priority": 3, "emphasis": "standard", "rationale": "actionable entry/stop/target"},
+        {"id": "price_targets",        "title": "Price Targets",        "priority": 4, "emphasis": "standard", "rationale": "projected ranges"},
+        {"id": "catalysts",            "title": "Active Catalysts",     "priority": 5, "emphasis": "standard", "rationale": "what moves the price next"},
+        {"id": "risk_factors",         "title": "Risk Factors",         "priority": 6, "emphasis": "standard", "rationale": "what breaks the thesis"},
+        {"id": "dissenting_views",     "title": "Dissenting Views",     "priority": 7, "emphasis": "compact",  "rationale": "minority arguments"},
+        {"id": "intel_briefing",       "title": "Intelligence Briefing","priority": 8, "emphasis": "standard", "rationale": "scraped fundamentals + news"},
+        {"id": "cross_examination",    "title": "Cross-Examination",    "priority": 9, "emphasis": "compact",  "rationale": "targeted agent Q&A"},
+    ]
+
+    def design(
+        self,
+        asset_info: Dict[str, Any],
+        summary: Dict[str, Any],
+        intel_briefing: Dict[str, Any],
+        cross_exam_count: int,
+        attached_news_count: int,
+        has_realtime_price: bool,
+    ) -> Dict[str, Any]:
+        """Return {sections: [...], layout_rationale: "..."} or a default
+        spec on any failure. Caller should always pass the result straight
+        into the return dict — the frontend gracefully ignores unknown
+        slot ids so it's safe if this agent hallucinates."""
+        fallback = self._fallback(has_realtime_price, cross_exam_count, attached_news_count)
+        if not llm_available():
+            return fallback
+
+        asset_name = asset_info.get("asset_name") or asset_info.get("symbol") or "asset"
+        asset_class = (asset_info.get("asset_class") or "unknown").lower()
+        rec = (summary or {}).get("recommendation") or {}
+        has_trade_plan = bool(rec.get("action")) and rec.get("action") not in (None, "", "HOLD")
+        has_targets = any(
+            (summary or {}).get(k) for k in ("price_target_low", "price_target_mid", "price_target_high")
+        )
+        intel_bull = len((intel_briefing or {}).get("bull_case") or [])
+        intel_bear = len((intel_briefing or {}).get("bear_case") or [])
+
+        user_prompt = f"""Asset: {asset_name} ({asset_class})
+Has realtime price quote: {has_realtime_price}
+Has actionable trade plan: {has_trade_plan}
+Has explicit price targets: {has_targets}
+Intelligence briefing: {intel_bull} bull points, {intel_bear} bear points
+Cross-exam responses: {cross_exam_count}
+Attached news articles wired by user: {attached_news_count}
+Dissenting views present: {bool((summary or {}).get('dissenting_views'))}
+Risk factors present: {bool((summary or {}).get('risk_factors'))}
+
+Design the report layout."""
+
+        try:
+            spec = chat_completion_json(
+                system_prompt=LAYOUT_DESIGNER_PROMPT,
+                user_message=user_prompt,
+                temperature=0.3,
+                max_tokens=900,
+            )
+        except Exception:
+            return fallback
+
+        if not isinstance(spec, dict):
+            return fallback
+        sections = spec.get("sections")
+        if not isinstance(sections, list) or not sections:
+            return fallback
+
+        # Defensive cleaning — drop anything that doesn't look like a
+        # valid section, and clamp priority/emphasis to known values.
+        allowed = {
+            "realtime_price", "consensus", "trade_plan", "price_targets",
+            "catalysts", "fundamentals", "macro", "attached_news",
+            "intel_briefing", "cross_examination", "risk_factors",
+            "dissenting_views", "convergence_timeline",
+            "agent_research_trail", "debate_thread",
+        }
+        cleaned: List[Dict[str, Any]] = []
+        seen: set = set()
+        for s in sections:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("id") or "").strip()
+            if sid not in allowed or sid in seen:
+                continue
+            seen.add(sid)
+            emphasis = str(s.get("emphasis") or "standard").lower()
+            if emphasis not in ("hero", "standard", "compact"):
+                emphasis = "standard"
+            try:
+                priority = int(s.get("priority") or (len(cleaned) + 1))
+            except Exception:
+                priority = len(cleaned) + 1
+            cleaned.append({
+                "id": sid,
+                "title": str(s.get("title") or sid.replace("_", " ").title())[:60],
+                "priority": priority,
+                "emphasis": emphasis,
+                "rationale": str(s.get("rationale") or "")[:200],
+            })
+
+        # Guarantee the pinned top slots show up even if the LLM skipped
+        # them — the frontend relies on these for the page header.
+        must_have: List[Dict[str, Any]] = []
+        if has_realtime_price and not any(s["id"] == "realtime_price" for s in cleaned):
+            must_have.append({"id": "realtime_price", "title": "Current Price", "priority": 0, "emphasis": "hero", "rationale": "live anchor (auto-added)"})
+        if not any(s["id"] == "consensus" for s in cleaned):
+            must_have.append({"id": "consensus", "title": "Debate Consensus", "priority": 1, "emphasis": "hero", "rationale": "headline (auto-added)"})
+        cleaned = must_have + cleaned
+
+        rationale = str(spec.get("layout_rationale") or "")[:600]
+        return {"sections": cleaned, "layout_rationale": rationale}
+
+    def _fallback(
+        self, has_realtime_price: bool, cross_exam_count: int, attached_news_count: int,
+    ) -> Dict[str, Any]:
+        secs = [s for s in self.DEFAULT_SECTIONS]
+        if not has_realtime_price:
+            secs = [s for s in secs if s["id"] != "realtime_price"]
+        if cross_exam_count == 0:
+            secs = [s for s in secs if s["id"] != "cross_examination"]
+        if attached_news_count > 0:
+            secs.insert(
+                2 if has_realtime_price else 1,
+                {"id": "attached_news", "title": "Attached News", "priority": 2, "emphasis": "standard", "rationale": "user-wired evidence"},
+            )
+        return {"sections": secs, "layout_rationale": "default layout (LLM unavailable)"}
+
+
+# ---------------------------------------------------------------------------
+# Stage 5.6: Narrative Reporter
+# ---------------------------------------------------------------------------
+#
+# The final user-facing report is a *prose* document, not a grid of tiles.
+# Each asset class gets a different literary form so the reader consumes the
+# information the way they naturally think about that asset:
+#
+#   crypto     → news blog     (headline + deck + narrative paragraphs, active
+#                                voice, catalyst-driven, "as of …")
+#   stock/etf  → research note (Executive Summary → Thesis → Risks → Conclusion)
+#   commodity  → macro brief   (Supply/Demand → Geopolitics → Outlook)
+#   forex      → policy brief  (Central bank outlook → rate differentials → flows)
+#   index      → macro note    (mix of research-note + macro-brief)
+#
+# Citations
+# ---------
+# Claims must be attributed. The report uses two token kinds the frontend
+# renderer + PDF export both understand:
+#
+#   [[agent:<entity_id>]]   →  inline clickable author pill ("Anuj Kapoor,
+#                              Fundamental Analyst") that opens AgentDetailPanel
+#   [[src:<N>]]             →  superscript footnote resolving to an entry in
+#                              the `sources` array at the bottom of the report
+#
+# The LLM is given a pre-computed list of valid agent ids and numbered source
+# URLs. It cannot cite anything outside those pools, so the output is always
+# resolvable even when the model hallucinates words around the tokens.
+#
+# Output shape
+# ------------
+#   {
+#     "style":    "news_blog" | "research_note" | "macro_brief" | "policy_brief",
+#     "title":    "<headline>",
+#     "subtitle": "<deck / one-line summary>",
+#     "byline":   "<Swarm consensus — N panelists, N rounds>",
+#     "sections": [
+#       { "heading": "Introduction", "body_md": "paragraph 1…" },
+#       { "heading": "Key catalysts", "body_md": "…" },
+#       …
+#     ],
+#     "sources": [
+#       { "id": 1, "url": "https://…", "title": "Citation title",
+#         "publisher": "…", "via": "web_search" | "fetch_news" |
+#                                  "attached_news" | "cross_exam" }
+#     ]
+#   }
+
+NARRATIVE_STYLE_BY_CLASS = {
+    "crypto":    "news_blog",
+    "stock":     "research_note",
+    "equity":    "research_note",
+    "etf":       "research_note",
+    "index":     "macro_brief",
+    "commodity": "macro_brief",
+    "forex":     "policy_brief",
+    "currency":  "policy_brief",
+}
+
+NARRATIVE_REPORTER_PROMPT = """You are a senior financial journalist + equity research editor. Turn the machine-generated debate output into a READABLE PROSE REPORT — the way the reader actually wants to consume it, not a grid of tiles.
+
+## STYLE FOR THIS ASSET
+style = "{style}"  // one of: news_blog, research_note, macro_brief, policy_brief
+
+Asset class: {asset_class}
+Asset name: {asset_name}
+Consensus: {consensus_direction} @ {confidence}% confidence
+
+### When style = "news_blog"  (crypto, retail-accessible)
+- Lead with a clear news headline (max 90 chars). Then a deck subtitle.
+- Body: 4-7 narrative paragraphs, active voice, past→present→forward arc.
+- Sections: "What happened", "Why it matters", "The bull case", "The bear case", "Watch for".
+- Think Bloomberg / CoinDesk / Reuters style. DO NOT say "the panel concluded".
+
+### When style = "research_note"  (stocks, ETFs)
+- Sections: "Executive Summary" (3-5 sentences), "Investment Thesis",
+  "Supporting Evidence", "Risks to the Thesis", "Recommendation".
+- Formal, sell-side tone. Cite specific data points, not vibes.
+
+### When style = "macro_brief"  (commodities, indices)
+- Sections: "Summary", "Supply / demand balance" OR "Macro drivers",
+  "Geopolitical / policy overlay", "Scenarios", "Implications".
+- Short paragraphs, each opens with the claim.
+
+### When style = "policy_brief"  (forex, currencies)
+- Sections: "Summary", "Central bank outlook", "Rate & flow dynamics",
+  "Risk factors", "Outlook".
+- Frame trades in relative terms (pair, differential) rather than absolute.
+
+## CITATIONS (HARD RULE)
+Every non-trivial claim MUST cite either a panelist or a source.
+
+- Cite a panelist:  [[agent:<entity_id>]]
+- Cite a source:    [[src:<N>]]
+
+Use ONLY the ids / numbers from the pools below. Do NOT invent.
+
+## PANELIST POOL (use these exact ids)
+{agent_pool}
+
+## SOURCE POOL (use these exact numbers)
+{source_pool}
+
+## DEBATE EXCERPTS (select quotes for grounding)
+{excerpts}
+
+## INTELLIGENCE BRIEFING (for supporting facts)
+Executive summary: {intel_summary}
+Bull case: {intel_bull}
+Bear case: {intel_bear}
+Key events: {intel_events}
+Data points: {intel_points}
+
+## USER-ATTACHED NEWS (treat as primary evidence, highest priority)
+{attached_news_block}
+
+## CROSS-EXAMINATION HIGHLIGHTS
+{cross_exam_block}
+
+## CURRENT PRICE (anchor every number to this)
+{realtime_price_block}
+
+## OUTPUT
+Return a JSON object with this EXACT shape:
+
+{{
+  "style": "{style}",
+  "title": "<short headline, under 90 chars>",
+  "subtitle": "<one-line deck, under 140 chars>",
+  "byline": "<Swarm consensus — N panelists · N rounds · {consensus_direction}>",
+  "sections": [
+    {{ "heading": "<section title>", "body_md": "<paragraphs; use [[agent:id]] and [[src:N]] inline>" }},
+    ...
+  ]
+}}
+
+Rules:
+- 4-7 sections.
+- Each body_md has 1-4 paragraphs separated by blank lines.
+- Paragraphs are PROSE. NO bullet lists (max 1 short list per section if truly needed).
+- Every paragraph has at least one citation token.
+- Use real names where available via the agent tokens (the frontend renders them).
+- Respect the current price — never contradict it.
+- Do NOT include a sources list in the output; the orchestrator merges it from the pool."""
+
+
+class NarrativeReporter:
+    """Produces the final prose report that replaces the old tile grid.
+
+    Never raises. On any LLM failure it returns a minimal default narrative
+    so the Run Stats tab always has something readable to show.
+    """
+
+    MAX_AGENTS_IN_POOL = 40
+    MAX_SOURCES_IN_POOL = 30
+    MAX_EXCERPTS = 18
+
+    def report(
+        self,
+        asset_info: Dict[str, Any],
+        summary: Dict[str, Any],
+        intel_briefing: Dict[str, Any],
+        thread: List[Dict[str, Any]],
+        entities: List[Dict[str, Any]],
+        cross_exam_results: List[Dict[str, Any]],
+        agent_research: Dict[str, List[Dict[str, Any]]],
+        attached_news: List[Dict[str, Any]],
+        realtime_price: Any,
+    ) -> Dict[str, Any]:
+        asset_class = str(asset_info.get("asset_class") or "unknown").lower()
+        asset_name = str(asset_info.get("asset_name") or asset_info.get("symbol") or "the asset")
+        style = NARRATIVE_STYLE_BY_CLASS.get(asset_class, "research_note")
+        direction = str(summary.get("consensus_direction") or "NEUTRAL")
+        confidence = summary.get("confidence") or 0
+        try:
+            confidence_int = int(round(float(confidence)))
+        except Exception:  # noqa: BLE001
+            confidence_int = 0
+
+        # Build the deterministic pools we pass to the LLM. Everything the
+        # model cites must come from one of these — no hallucinated URLs,
+        # no invented entity ids.
+        agent_pool = self._build_agent_pool(entities, thread, self.MAX_AGENTS_IN_POOL)
+        sources = self._build_source_pool(
+            agent_research, attached_news, entities, self.MAX_SOURCES_IN_POOL
+        )
+        excerpts = self._build_excerpts(thread, entities, self.MAX_EXCERPTS)
+
+        # Fallback: LLM unavailable → synthesize a minimal narrative from the
+        # same inputs so the UI still has prose to render.
+        if not llm_available():
+            return self._fallback(style, asset_name, asset_class, direction,
+                                  confidence_int, excerpts, sources, entities)
+
+        realtime_block = self._format_realtime(realtime_price)
+        attached_block = self._format_attached_news(attached_news, sources)
+        cross_exam_block = self._format_cross_exam(cross_exam_results, entities)
+
+        user_prompt = NARRATIVE_REPORTER_PROMPT.format(
+            style=style,
+            asset_class=asset_class,
+            asset_name=asset_name,
+            consensus_direction=direction,
+            confidence=confidence_int,
+            agent_pool=agent_pool or "(no panelists)",
+            source_pool=self._format_source_pool(sources) or "(no external sources)",
+            excerpts=excerpts or "(no debate excerpts)",
+            intel_summary=(intel_briefing or {}).get("executive_summary", "")[:800],
+            intel_bull="; ".join((intel_briefing or {}).get("bull_case", [])[:5])[:900],
+            intel_bear="; ".join((intel_briefing or {}).get("bear_case", [])[:5])[:900],
+            intel_events="; ".join((intel_briefing or {}).get("key_events", [])[:5])[:600],
+            intel_points="; ".join((intel_briefing or {}).get("data_points", [])[:6])[:800],
+            attached_news_block=attached_block or "(none)",
+            cross_exam_block=cross_exam_block or "(none)",
+            realtime_price_block=realtime_block or "(unavailable)",
+        )
+
+        try:
+            spec = chat_completion_json(
+                system_prompt=user_prompt,
+                user_message="Write the report now. Return the JSON object and nothing else.",
+                temperature=0.45,
+                max_tokens=3800,
+                timeout_s=180.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return self._fallback(style, asset_name, asset_class, direction,
+                                  confidence_int, excerpts, sources, entities,
+                                  error=str(exc)[:120])
+
+        if not isinstance(spec, dict) or not spec.get("sections"):
+            return self._fallback(style, asset_name, asset_class, direction,
+                                  confidence_int, excerpts, sources, entities)
+
+        cleaned_sections: List[Dict[str, str]] = []
+        for s in spec.get("sections") or []:
+            if not isinstance(s, dict):
+                continue
+            heading = str(s.get("heading") or "").strip()[:120]
+            body = str(s.get("body_md") or "").strip()
+            if not heading or not body:
+                continue
+            cleaned_sections.append({"heading": heading, "body_md": body[:6000]})
+        if not cleaned_sections:
+            return self._fallback(style, asset_name, asset_class, direction,
+                                  confidence_int, excerpts, sources, entities)
+
+        return {
+            "style": str(spec.get("style") or style),
+            "title": str(spec.get("title") or f"{asset_name} — {direction.title()} consensus")[:160],
+            "subtitle": str(spec.get("subtitle") or "")[:220],
+            "byline": str(spec.get("byline") or
+                          f"Swarm consensus — {len(entities)} panelists · {direction} @ {confidence_int}%")[:220],
+            "sections": cleaned_sections,
+            "sources": sources,
+        }
+
+    # ─── Pool builders ─────────────────────────────────────────────────
+
+    def _build_agent_pool(self, entities: List[Dict[str, Any]], thread: List[Dict[str, Any]], limit: int) -> str:
+        """Return a numbered list of panelists the LLM may cite. Ordered
+        by message count (most active first) so the most-quotable agents
+        are in the prompt's attention window even if we truncate."""
+        msg_count: Dict[str, int] = {}
+        for m in thread:
+            eid = m.get("entity_id") or ""
+            if eid:
+                msg_count[eid] = msg_count.get(eid, 0) + 1
+        ranked = sorted(
+            entities,
+            key=lambda e: msg_count.get(e.get("id", ""), 0),
+            reverse=True,
+        )[:limit]
+        lines = []
+        for e in ranked:
+            eid = e.get("id", "")
+            name = e.get("name", "?")
+            role = e.get("role", "")
+            spec = e.get("specialization", "")
+            stance = e.get("stance", "")
+            extras = "/".join(x for x in (spec, stance) if x)
+            lines.append(f"  [[agent:{eid}]] = {name} — {role}" + (f" ({extras})" if extras else ""))
+        return "\n".join(lines)
+
+    def _build_source_pool(
+        self,
+        agent_research: Dict[str, List[Dict[str, Any]]],
+        attached_news: List[Dict[str, Any]],
+        entities: List[Dict[str, Any]],
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """Flatten every externally-sourced URL the agents used into a
+        numbered list. Attached news is listed first (highest priority),
+        then agents' web research."""
+        sources: List[Dict[str, Any]] = []
+        seen_urls: set = set()
+
+        # 1. Attached news first — user-provided evidence always outranks
+        #    scraped research.
+        for a in (attached_news or [])[:10]:
+            url = (a.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            sources.append({
+                "id": len(sources) + 1,
+                "url": url,
+                "title": (a.get("title") or "Untitled")[:180],
+                "publisher": (a.get("source") or "")[:80],
+                "via": "attached_news",
+            })
+            if len(sources) >= limit:
+                return sources
+
+        # 2. Agent research findings — extract Markdown links from the
+        #    text the tool returned ("- [Title](url): snippet").
+        import re
+        link_re = re.compile(r"\[([^\]]{1,160})\]\((https?://[^)]+)\)")
+        entity_name_by_id = {e.get("id", ""): e.get("name", "") for e in entities}
+        for eid, findings in (agent_research or {}).items():
+            author = entity_name_by_id.get(eid, "")
+            for f in findings or []:
+                text = str(f.get("result") or "")
+                for m in link_re.finditer(text):
+                    title = m.group(1).strip()[:180]
+                    url = m.group(2).strip()
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    sources.append({
+                        "id": len(sources) + 1,
+                        "url": url,
+                        "title": title or "Untitled",
+                        "publisher": f.get("tool", "") or "",
+                        "via": "agent_research",
+                        "cited_by_agent": author,
+                    })
+                    if len(sources) >= limit:
+                        return sources
+        return sources
+
+    def _build_excerpts(self, thread: List[Dict[str, Any]], entities: List[Dict[str, Any]], limit: int) -> str:
+        """Pick the highest-signal messages so the LLM has concrete
+        material to quote. Priority: strongest sentiment first, then
+        messages with an explicit price_prediction."""
+        name_by_id = {e.get("id", ""): e.get("name", "?") for e in entities}
+        role_by_id = {e.get("id", ""): e.get("role", "") for e in entities}
+
+        def score(m: Dict[str, Any]) -> float:
+            s = 0.0
+            try:
+                sentiment = float(m.get("sentiment") or 0)
+                s += abs(sentiment)
+            except Exception:  # noqa: BLE001
+                pass
+            if m.get("price_prediction"):
+                s += 0.5
+            return s
+
+        ranked = sorted(thread or [], key=score, reverse=True)[:limit]
+        lines = []
+        for m in ranked:
+            eid = m.get("entity_id") or ""
+            nm = name_by_id.get(eid, m.get("entity_name", "?"))
+            role = role_by_id.get(eid, m.get("entity_role", ""))
+            rnd = m.get("round", "?")
+            content = (m.get("content") or "").strip().replace("\n", " ")
+            sent = m.get("sentiment")
+            tail = f" sentiment={float(sent):+.2f}" if isinstance(sent, (int, float)) else ""
+            lines.append(f"- [[agent:{eid}]] ({nm}, {role}, round {rnd}{tail}): {content[:360]}")
+        return "\n".join(lines)
+
+    # ─── Formatters for LLM context ────────────────────────────────────
+
+    def _format_source_pool(self, sources: List[Dict[str, Any]]) -> str:
+        lines = []
+        for s in sources:
+            via = s.get("via", "")
+            pub = s.get("publisher", "")
+            meta = "/".join(x for x in (pub, via) if x)
+            lines.append(f"  [[src:{s['id']}]] = {s['title']} — {s['url']}" + (f" ({meta})" if meta else ""))
+        return "\n".join(lines)
+
+    def _format_realtime(self, realtime_price: Any) -> str:
+        if not realtime_price:
+            return ""
+        try:
+            p = float(getattr(realtime_price, "price", None) or 0)
+            src = str(getattr(realtime_price, "source", "") or "")
+            sym = str(getattr(realtime_price, "symbol", "") or "")
+            if p <= 0:
+                return ""
+            return f"{sym}: ${p:,.2f} (source: {src})"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _format_attached_news(self, attached_news: List[Dict[str, Any]], sources: List[Dict[str, Any]]) -> str:
+        if not attached_news:
+            return ""
+        src_by_url = {s.get("url"): s for s in sources if s.get("via") == "attached_news"}
+        lines = []
+        for a in attached_news[:10]:
+            url = a.get("url", "")
+            src = src_by_url.get(url)
+            cite = f"[[src:{src['id']}]]" if src else ""
+            title = (a.get("title") or "Untitled")[:160]
+            pub = a.get("source") or ""
+            lines.append(f"- {cite} {title} ({pub}): {(a.get('summary') or '')[:220]}")
+        return "\n".join(lines)
+
+    def _format_cross_exam(self, cross_exam_results: List[Dict[str, Any]], entities: List[Dict[str, Any]]) -> str:
+        if not cross_exam_results:
+            return ""
+        name_by_id = {e.get("id", ""): e.get("name", "?") for e in entities}
+        lines = []
+        for cx in cross_exam_results[:6]:
+            eid = cx.get("entity_id") or ""
+            nm = name_by_id.get(eid, cx.get("entity_name", "?"))
+            shift = cx.get("conviction_change", "unchanged")
+            q = (cx.get("question") or "").strip()[:220]
+            r = (cx.get("response") or "").strip()[:240]
+            lines.append(f"- [[agent:{eid}]] ({nm}) [{shift}]: Q: {q} | A: {r}")
+        return "\n".join(lines)
+
+    # ─── Deterministic fallback ────────────────────────────────────────
+
+    def _fallback(
+        self,
+        style: str,
+        asset_name: str,
+        asset_class: str,
+        direction: str,
+        confidence: int,
+        excerpts: str,
+        sources: List[Dict[str, Any]],
+        entities: List[Dict[str, Any]],
+        error: str = "",
+    ) -> Dict[str, Any]:
+        """Hand-written minimal narrative so the UI is never empty.
+        Only used when the LLM call fails (timeout, network outage,
+        quota exhausted, JSON parse failure).
+
+        The excerpts string uses `-` bullets joined by single newlines;
+        the frontend `splitParagraphs` helper splits on BLANK lines,
+        so without conversion it all renders as one wall of text.
+        We split the bullet list into one paragraph per excerpt and,
+        where possible, group them into bull / bear / neutral buckets
+        based on the embedded sentiment marker so the reader sees the
+        shape of the debate even without a written narrative.
+        """
+        entity_count = len(entities)
+        err_note = f": {error}" if error else ""
+        title = f"{asset_name} — {direction.title()} consensus at {confidence}%"
+        subtitle = (
+            f"Fallback narrative — the LLM writer was unavailable{err_note}. "
+            f"Content below is synthesised directly from the {len(excerpts.splitlines()) if excerpts else 0}-excerpt "
+            f"strongest-signal subset of the debate thread."
+        )
+        byline = f"Swarm consensus — {entity_count} panelists · {direction} @ {confidence}%"
+
+        # Intro paragraph explains WHY the user is seeing a skinny report.
+        intro = (
+            f"The panel closed the debate **{direction.lower()}** on "
+            f"{asset_name} with {confidence}% weighted confidence. The "
+            f"primary narrative writer could not reach the language model"
+            f"{err_note}, so this is a deterministic fallback. The panelists' "
+            f"own strongest-signal quotes are below — grouped by stance so "
+            f"you can still see the shape of the argument."
+        )
+
+        # Split the excerpt blob into individual entries and bucket by
+        # the embedded "sentiment=+X.XX" / "sentiment=-X.XX" marker.
+        bull_paras: List[str] = []
+        bear_paras: List[str] = []
+        neutral_paras: List[str] = []
+        import re as _re
+        sent_re = _re.compile(r"sentiment=([+-]?\d*\.?\d+)")
+        for raw in (excerpts or "").split("\n"):
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("- "):
+                line = line[2:]
+            m = sent_re.search(line)
+            if m:
+                try:
+                    s = float(m.group(1))
+                except Exception:  # noqa: BLE001
+                    s = 0.0
+            else:
+                s = 0.0
+            if s > 0.2:
+                bull_paras.append(line)
+            elif s < -0.2:
+                bear_paras.append(line)
+            else:
+                neutral_paras.append(line)
+
+        sections: List[Dict[str, str]] = [
+            {"heading": "Summary", "body_md": intro},
+        ]
+
+        # Each bucket gets one section; each excerpt becomes its own
+        # paragraph (blank-line separated so the frontend renders them
+        # as real paragraphs rather than a run-on blob).
+        if bull_paras:
+            sections.append({
+                "heading": "What the bulls said",
+                "body_md": "\n\n".join(bull_paras),
+            })
+        if bear_paras:
+            sections.append({
+                "heading": "What the bears said",
+                "body_md": "\n\n".join(bear_paras),
+            })
+        if neutral_paras:
+            sections.append({
+                "heading": "Observers & mixed views",
+                "body_md": "\n\n".join(neutral_paras),
+            })
+        if not (bull_paras or bear_paras or neutral_paras):
+            sections.append({
+                "heading": "Panelist voices",
+                "body_md": (
+                    "No strong-signal excerpts were available from the debate "
+                    "thread. This usually means the LLM connection failed "
+                    "before any round produced quotable messages. Check the "
+                    "Run Warnings banner at the top of this tab for the "
+                    "specific errors, or retry — the swarm is stateless and "
+                    "safe to re-run."
+                ),
+            })
+
+        return {
+            "style": style,
+            "title": title[:160],
+            "subtitle": subtitle[:300],
+            "byline": byline[:220],
+            "sections": sections,
+            "sources": sources,
+        }
 
 
 class SummaryAgent:

@@ -310,8 +310,11 @@ export interface ChartWindow {
   id: string;
   /** What kind of content this window holds. Defaults to "chart" for
    *  backward compatibility with windows created before the union was
-   *  introduced. */
-  kind?: "chart" | "news" | "skill";
+   *  introduced. `skill_launcher` is a user-placeable node that
+   *  represents "I want to run this skill" — it has an input wire
+   *  slot for data and runs on demand, unlike `skill` which is an
+   *  already-produced output. */
+  kind?: "chart" | "news" | "skill" | "skill_launcher";
 
   /** Chart-kind only: which dataset this window shows. null = empty. */
   datasetId: string | null;
@@ -336,6 +339,16 @@ export interface ChartWindow {
   skillContent?: {
     componentId: string;   // must match a key in SKILL_OUTPUT_COMPONENTS
     props?: Record<string, unknown>;
+  };
+
+  /** Skill-launcher-kind only: state of the user-placed launcher node.
+   *  `skillId` identifies which skill will be invoked when the user
+   *  clicks Run; `status` is an in-memory run indicator; `summary`
+   *  is a short human-readable note shown after a run completes. */
+  launcher?: {
+    skillId: string;
+    status?: "idle" | "running" | "done" | "error";
+    summary?: string;
   };
 
   /** Position in px from Canvas top-left. */
@@ -648,6 +661,64 @@ export interface SimulationDebate {
   dataFeeds?: Record<string, string>;                       // general/technical/volume/quant/macro/structure
   agentResearch?: Record<string, AgentResearchFinding[]>;   // entityId → findings
   convergenceTimeline?: ConvergenceDataPoint[];
+  // Live tick fetched right before the run — agents were pinned to
+  // this price to prevent quoting stale bars. Source is one of
+  // "binance" / "yfinance" / etc. Absent when the realtime fetch
+  // failed (network, unsupported symbol) — renderer then falls back
+  // to closes[-1].
+  realtimePrice?: {
+    price: number;
+    source: string;
+    fetched_at: number;
+    symbol: string;
+  } | null;
+  // News articles the user wired into the predict_analysis launcher.
+  // Normalized shape from the backend — renderer echoes this as the
+  // "Attached News" section per the layout spec.
+  attachedNews?: Array<{
+    title: string;
+    url: string;
+    source: string;
+    summary: string;
+    published_at: string;
+    tickers: string[];
+  }>;
+  // Asset-aware layout picked by the LayoutDesigner agent (Stage 5.5).
+  // Frontend renderer + PDF export iterate `sections` in priority
+  // order; any `id` the renderer doesn't recognise is silently
+  // skipped, so adding new slots is backward-compatible.
+  layout?: {
+    sections: Array<{
+      id: string;
+      title: string;
+      priority: number;
+      emphasis: "hero" | "standard" | "compact";
+      rationale: string;
+    }>;
+    layout_rationale?: string;
+  } | null;
+  // Asset-class-aware PROSE report (news blog / research note / macro
+  // brief / policy brief) that replaces the tile grid in Run Stats.
+  // `body_md` strings contain inline citation tokens:
+  //   [[agent:<entity_id>]]   → clickable panelist pill
+  //   [[src:<N>]]             → superscript footnote
+  // `sources[]` carries the numbered footnotes. Frontend resolver:
+  // `apps/web/src/lib/narrativeCitations.ts`.
+  narrativeReport?: {
+    style: "news_blog" | "research_note" | "macro_brief" | "policy_brief";
+    title: string;
+    subtitle?: string;
+    byline?: string;
+    sections: Array<{ heading: string; body_md: string }>;
+    sources: Array<{
+      id: number;
+      url: string;
+      title: string;
+      publisher?: string;
+      via?: "attached_news" | "agent_research" | "cross_exam" | string;
+      cited_by_agent?: string;
+    }>;
+  } | null;
   // Errors / timeouts / warnings emitted by the backend pipeline. Rendered
   // as a prominent banner in Run Stats so the user can see what went wrong
   // without opening server logs.

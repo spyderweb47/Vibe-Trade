@@ -165,48 +165,70 @@ export function AppShell({ children }: AppShellProps) {
         />
       )}
 
-      {/* Right Sidebar — chat, same on every route */}
+      {/* Right Sidebar — chat, same on every route.
+          Collapses to a 44px rail (matching LeftSidebar's pattern)
+          instead of 0 width, so the toggle button is ALWAYS visible
+          in its own column and never needs to be overlaid on top of
+          RightSidebar's own header (which was causing the CHAT/CODE
+          tab to glitch under a floating chevron). */}
       <div
         className={`flex shrink-0 transition-[width] duration-200 ease-out ${
           isNarrow ? "absolute right-0 top-0 h-full z-40 shadow-2xl" : ""
         }`}
         style={{
-          width: sidebarCollapsed ? 0 : sidebarWidth,
+          width: sidebarCollapsed ? 44 : sidebarWidth,
           background: "var(--surface)",
-          borderLeft: sidebarCollapsed ? "none" : "1px solid var(--border)",
-          overflow: sidebarCollapsed ? "hidden" : "visible",
+          borderLeft: "1px solid var(--border)",
+          overflow: "hidden",
         }}
       >
+        {/* Resize handle — only when expanded. Sits on the outer
+            (center-facing) edge of the sidebar, same side as the
+            left sidebar's handle for visual symmetry. */}
         {!sidebarCollapsed && (
-          <>
-            <div
-              onMouseDown={onSidebarResizeStart}
-              className="w-1 cursor-ew-resize hover:bg-[var(--accent)] transition-colors shrink-0"
-            />
-            <div className="flex-1 min-w-0 overflow-hidden">
-              <RightSidebar />
-            </div>
-          </>
+          <div
+            onMouseDown={onSidebarResizeStart}
+            className="w-1 cursor-ew-resize hover:bg-[var(--accent)] transition-colors shrink-0"
+          />
+        )}
+
+        {/* 44px toggle rail — always rendered. In collapsed state
+            this is the entire sidebar; in expanded state it's a
+            slim column between the resize handle and the chat. */}
+        <div
+          className="flex shrink-0 flex-col items-center pt-2"
+          style={{
+            width: 44,
+            borderRight: sidebarCollapsed ? "none" : "1px solid var(--border-subtle)",
+          }}
+        >
+          <button
+            onClick={toggleRightSidebar}
+            className="flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-[var(--surface-2)]"
+            style={{ color: "var(--text-tertiary)" }}
+            title={sidebarCollapsed ? "Show chat" : "Hide chat"}
+            aria-label={sidebarCollapsed ? "Show chat panel" : "Hide chat panel"}
+          >
+            {/* Chevron direction flips with state:
+                  collapsed → "‹" (open the panel to the left)
+                  expanded  → "›" (close the panel back to the right) */}
+            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path
+                d={sidebarCollapsed ? "M15 19l-7-7 7-7" : "M9 5l7 7-7 7"}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        {/* Main chat content — only when expanded */}
+        {!sidebarCollapsed && (
+          <div className="flex-1 min-w-0 overflow-hidden">
+            <RightSidebar />
+          </div>
         )}
       </div>
-
-      {/* Floating toggle for collapsed right sidebar */}
-      {sidebarCollapsed && !isNarrow && (
-        <button
-          onClick={toggleRightSidebar}
-          className="absolute top-2 right-2 z-20 flex h-7 w-7 items-center justify-center transition-colors hover:bg-[var(--surface-2)]"
-          style={{
-            background: "var(--surface)",
-            color: "var(--accent)",
-            border: "1px solid var(--border)",
-          }}
-          title="Show chat"
-        >
-          <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-      )}
     </div>
   );
 }

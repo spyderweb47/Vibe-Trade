@@ -341,17 +341,29 @@ def compute_levels(bars: list) -> str:
 
 # ─── Tool Registry ───────────────────────────────────────────────────────
 
-# Maps persona specialization/role → list of tool names they can use
+# Maps persona specialization/role → list of tool names they can use.
+#
+# Indicators deliberately removed: `run_indicator` and `compute_levels`
+# were flooding debates with technical chatter (RSI / MACD / Bollinger
+# bands per round) which tilted both the discussion AND the final
+# report toward technical analysis — at the expense of fundamentals,
+# macro, and news. Every role now leans on external sources
+# (web_search, fetch_news, fetch_url, fetch_pdf, fetch_policy,
+# scrape_webpage) so the debate is grounded in real facts rather than
+# rederived chart squiggles. The chart summary (multi-timeframe
+# trend/volatility) is still passed in as context — what's removed is
+# the ability to re-run indicators on demand and cite specific
+# thresholds mid-debate.
 ROLE_TOOL_MAP: Dict[str, List[str]] = {
-    "technical": ["run_indicator", "compute_levels"],
-    "quant": ["run_indicator", "compute_levels"],
-    "fundamental": ["web_search", "fetch_news", "fetch_url"],
-    "macro": ["web_search", "fetch_news", "fetch_policy"],
-    "industry": ["web_search", "fetch_news", "fetch_url"],
-    "sentiment": ["web_search", "fetch_news"],
-    "geopolitical": ["web_search", "fetch_policy", "fetch_url"],
-    "general": ["web_search", "fetch_news"],
-    "observer": ["web_search", "fetch_news", "run_indicator"],
+    "technical":    ["web_search", "fetch_news", "fetch_url"],
+    "quant":        ["web_search", "fetch_news", "fetch_url"],
+    "fundamental":  ["web_search", "fetch_news", "fetch_url", "fetch_pdf", "scrape_webpage"],
+    "macro":        ["web_search", "fetch_news", "fetch_policy", "fetch_pdf", "scrape_webpage"],
+    "industry":     ["web_search", "fetch_news", "fetch_url", "scrape_webpage"],
+    "sentiment":    ["web_search", "fetch_news", "scrape_webpage"],
+    "geopolitical": ["web_search", "fetch_news", "fetch_policy", "fetch_url", "fetch_pdf"],
+    "general":      ["web_search", "fetch_news", "fetch_url"],
+    "observer":     ["web_search", "fetch_news", "fetch_url"],
 }
 
 
@@ -390,12 +402,28 @@ def execute_tool(
             return "No PDF URL provided."
         return fetch_pdf(url, max_chars=params.get("max_chars", 3000))
 
-    elif tool_name == "run_indicator":
-        indicator = params.get("indicator", "rsi")
-        return run_indicator(bars, indicator, params)
+    elif tool_name == "scrape_webpage":
+        # Alias for fetch_url with a larger default budget — lets
+        # fundamental/industry/sentiment agents pull the main body of
+        # an article, 10-K excerpt, or blog post without being cut
+        # off by the 3000-char default.
+        url = params.get("url", "")
+        if not url:
+            return "No URL provided."
+        return fetch_url(url, max_chars=params.get("max_chars", 6000))
 
-    elif tool_name == "compute_levels":
-        return compute_levels(bars)
+    elif tool_name in ("run_indicator", "compute_levels"):
+        # Indicators intentionally disabled at the dispatcher level —
+        # see ROLE_TOOL_MAP comment. Kept as an explicit rejection
+        # (instead of "Unknown tool") so any stale agent prompt that
+        # still calls them surfaces the reason in the UI.
+        return (
+            "Technical-indicator tools are disabled in this build. "
+            "Ground your analysis in the chart summary provided in "
+            "context and in news / fundamentals you can pull via "
+            "web_search, fetch_news, fetch_url, fetch_pdf, or "
+            "scrape_webpage."
+        )
 
     return f"Unknown tool: {tool_name}"
 
@@ -403,41 +431,52 @@ def execute_tool(
 def run_research_suite(
     asset_name: str,
     asset_class: str,
-    bars: list,
+    bars: list,  # noqa: ARG001 — retained for call-site compatibility
 ) -> Dict[str, str]:
     """
     Run a comprehensive research suite for the IntelligenceGatherer.
     Returns a dict of research_area → text findings.
+
+    Deliberately fundamentals/news-only now. Technical indicators and
+    key-level computation were pulled out because they dominated the
+    briefing (five indicators + levels = ~60% of the intel blob) and
+    caused downstream agents to fixate on technical narratives.
+    The chart summary is still passed separately as `main_summary`
+    and `data_feeds` in the orchestrator's knowledge bundle.
     """
     findings: Dict[str, str] = {}
 
-    # 1. Recent news
+    # 1. Recent news — the single most decision-relevant signal.
     news = fetch_news(asset_name, max_results=8)
     findings["recent_news"] = "\n".join(
         f"- {r['title']}: {r['snippet']}" for r in news
     ) if news else "No news found."
 
-    # 2. Market analysis
-    analysis = web_search(f"{asset_name} {asset_class} technical analysis outlook 2025", max_results=5)
-    findings["market_analysis"] = "\n".join(
+    # 2. Fundamentals / outlook (no "technical analysis" in the query
+    # anymore — was biasing DuckDuckGo toward chart-focused posts).
+    analysis = web_search(
+        f"{asset_name} {asset_class} fundamentals outlook catalyst 2025 2026",
+        max_results=5,
+    )
+    findings["fundamentals"] = "\n".join(
         f"- {r['title']}: {r['snippet']}" for r in analysis
-    ) if analysis else "No analysis found."
+    ) if analysis else "No fundamentals coverage found."
 
-    # 3. Regulatory/policy (if relevant)
+    # 3. Regulatory / policy (if relevant)
     if asset_class in ("commodity", "crypto", "forex"):
         policy = fetch_policy(f"{asset_name} {asset_class}", max_results=3)
         findings["regulatory"] = "\n".join(
             f"- {r['title']}: {r['snippet']}" for r in policy
         ) if policy else "No regulatory updates found."
 
-    # 4. Technical indicators
-    indicators = ["rsi", "macd", "bollinger", "atr", "vwap"]
-    ind_results = []
-    for ind in indicators:
-        ind_results.append(run_indicator(bars, ind))
-    findings["technical_indicators"] = "\n".join(ind_results)
-
-    # 5. Key levels
-    findings["key_levels"] = compute_levels(bars)
+    # 4. Macro / industry context — a second web search focused on
+    # the sector / macro drivers instead of the ticker itself.
+    sector = web_search(
+        f"{asset_name} sector macro driver catalyst 2026",
+        max_results=4,
+    )
+    findings["macro_context"] = "\n".join(
+        f"- {r['title']}: {r['snippet']}" for r in sector
+    ) if sector else "No macro/sector coverage found."
 
     return findings

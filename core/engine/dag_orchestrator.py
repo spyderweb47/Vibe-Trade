@@ -46,6 +46,7 @@ from core.agents.simulation_agents import (
     EntityGenerator,
     DiscussionAgent,
     CrossExaminer,
+    LayoutDesigner,
     ReACTReportAgent,
     SummaryAgent,
 )
@@ -94,6 +95,12 @@ class DebateOrchestrator:
         self.cross_examiner = CrossExaminer()
         self.report_agent = ReACTReportAgent()
         self.summary_agent = SummaryAgent()
+        self.layout_designer = LayoutDesigner()
+        # Stage 5.6 — prose "news blog / research note / macro brief"
+        # writer. Produces the final user-facing document that replaces
+        # the legacy tile grid in the Run Stats tab.
+        from core.agents.simulation_agents import NarrativeReporter
+        self.narrative_reporter = NarrativeReporter()
         # Run-level events we want to surface to the end user in the UI
         # (timeouts, errors, partial-failure warnings). Distinct from the
         # chatty _log() progress lines, which stay server-side.
@@ -150,9 +157,34 @@ class DebateOrchestrator:
         bars: list[dict],
         symbol: str,
         report_text: str = "",
+        realtime_price: Any = None,
+        attached_news: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Execute the full 5-stage pipeline."""
+        """Execute the full 5-stage pipeline.
+
+        Parameters
+        ----------
+        realtime_price : RealtimeQuote | None
+            Result of a live tick fetch done in the processor just
+            before calling this method. When present, it overrides
+            `closes[-1]` as the canonical "current price" that gets
+            pinned at the top of every agent prompt.
+        attached_news : list of dict | None
+            News articles the user wired into the predict_analysis
+            launcher node. Passed into IntelligenceGatherer as primary
+            evidence alongside (or instead of) the web-scraped intel.
+        """
         self._log("start", f"Debate starting for {symbol} — {len(bars)} bars")
+        attached_news = attached_news or []
+        if realtime_price is not None:
+            try:
+                self._log(
+                    "start",
+                    f"Realtime quote: {getattr(realtime_price, 'price', '?')} "
+                    f"from {getattr(realtime_price, 'source', '?')}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         # ─── Stage 1: Context Analysis ───────────────────────────────────
         self._log("stage1", "Classifying asset + analyzing market context...")
@@ -189,10 +221,44 @@ class DebateOrchestrator:
             "data_feeds": data_feeds,
             "intel_briefing": intel_briefing,
             "report_text": report_text,
+            "realtime_price": realtime_price,
+            "attached_news": attached_news,
         }
 
-        # Format the briefing as text for injection into agent prompts
+        # Format the briefing as text for injection into agent prompts.
+        # Pinned at the very top: the realtime quote — agents anchor
+        # any price target / stop / entry they mention to THIS number,
+        # not closes[-1] (which may be 15-30 min stale). Attached news
+        # is pinned right after so the user's evidence outranks anything
+        # the IntelligenceGatherer scraped.
+        pinned: List[str] = []
+        if realtime_price is not None:
+            try:
+                p = float(getattr(realtime_price, "price"))
+                src = str(getattr(realtime_price, "source", "realtime"))
+                pinned.append(
+                    f"## 🔒 CURRENT PRICE (top priority — overrides any "
+                    f"price you see in the bars): {p} ({src}). "
+                    f"Anchor every target / stop / entry to this number."
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if attached_news:
+            lines = ["## 📎 User-attached articles (treat as primary evidence):"]
+            for n in attached_news[:10]:
+                title = n.get("title") or "(untitled)"
+                src = n.get("source") or ""
+                pub = n.get("published_at") or ""
+                snippet = (n.get("summary") or "")[:220]
+                head = f"- [{src}{' · ' if src and pub else ''}{pub}] {title}"
+                lines.append(head)
+                if snippet:
+                    lines.append(f"  {snippet}")
+            pinned.append("\n".join(lines))
+
         briefing_text = self._format_briefing(intel_briefing)
+        if pinned:
+            briefing_text = "\n\n".join(pinned) + "\n\n" + briefing_text
 
         # ─── Stage 2: Persona Generation ─────────────────────────────────
         self._log("stage2", f"Generating personas (target: {self.entity_gen.TARGET_ENTITIES})...")
@@ -307,21 +373,12 @@ class DebateOrchestrator:
                         tool_name = f"{f['tool']}[q{f['iteration']}]"
                         tool_calls_log[tool_name] = f"Query: {f['query']}\nReasoning: {f['reasoning']}\n{f['result'][:500]}"
 
-                # 2. Local tools (run_indicator, compute_levels) — only in round 1 for quant/tech agents
-                if agent_tools and round_num == 1:
-                    from core.agents.swarm_tools import execute_tool
-                    local_tools = [t for t in agent_tools if t in ("run_indicator", "compute_levels")]
-                    local_outputs = []
-                    for tool_name in local_tools[:2]:
-                        try:
-                            result = execute_tool(tool_name, bars, asset_info.get("asset_name", symbol))
-                            if result and len(result) > 20:
-                                local_outputs.append(f"[{tool_name}]: {result[:1500]}")
-                                tool_calls_log[tool_name] = result[:500]
-                        except Exception as e:
-                            tool_calls_log[tool_name] = f"Error: {str(e)[:200]}"
-                    if local_outputs:
-                        tool_results_text += "\n\n## Local analysis:\n" + "\n".join(local_outputs)
+                # 2. Local indicator / level tools intentionally removed —
+                # they were creating a technical-analysis bias in the
+                # debate. Agents still see the chart summary + data
+                # feeds in context; they just can't rerun RSI/MACD/etc.
+                # on demand. Research findings from web tools (step 1)
+                # are the primary external signal now.
 
                 # Combine: general summary + specialization data + briefing + tools + memory
                 full_market = main_summary + "\n\n" + spec_data
@@ -580,6 +637,117 @@ class DebateOrchestrator:
                 "See `events` in the response or the UI 'Run Warnings' card for details.",
             )
 
+        # ─── Stage 5.5: Layout Designer ─────────────────────────────────
+        # Cheap LLM call that looks at the finished analysis and picks
+        # WHICH sections to show + in WHAT order based on asset class.
+        # Frontend renderer + PDF export both iterate this spec.
+        self._log("stage5.5", "Designing asset-aware report layout...")
+        layout: Dict[str, Any]
+        try:
+            layout = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.layout_designer.design,
+                    asset_info,
+                    summary,
+                    intel_briefing,
+                    len(cross_exam_results) if cross_exam_results else 0,
+                    len(attached_news) if attached_news else 0,
+                    realtime_price is not None,
+                ),
+                timeout=45.0,
+            )
+        except Exception as err:  # noqa: BLE001
+            self._event(
+                "warn",
+                "stage5.5",
+                f"Layout designer failed ({type(err).__name__}); using default layout.",
+            )
+            layout = self.layout_designer._fallback(
+                realtime_price is not None,
+                len(cross_exam_results) if cross_exam_results else 0,
+                len(attached_news) if attached_news else 0,
+            )
+        self._log("stage5.5", f"Layout: {[s['id'] for s in layout.get('sections', [])]}")
+
+        # ─── Stage 5.6: Narrative Reporter ──────────────────────────────
+        # Turn all the structured output (summary, intel, thread, cross-exams,
+        # research URLs) into a proper prose document — news blog / research
+        # note / macro brief / policy brief depending on asset class. This
+        # is what the user reads; the tile grid is kept as a debugging
+        # fallback only.
+        self._log("stage5.6", "Writing narrative report (news/research/macro)...")
+        narrative_report: Dict[str, Any]
+        try:
+            narrative_report = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.narrative_reporter.report,
+                    asset_info,
+                    summary,
+                    intel_briefing,
+                    thread,
+                    entities,
+                    cross_exam_results or [],
+                    agent_research_out,
+                    attached_news or [],
+                    realtime_price,
+                ),
+                timeout=240.0,
+            )
+        except asyncio.TimeoutError:
+            self._event(
+                "warn",
+                "stage5.6",
+                "Narrative reporter timed out after 4 minutes — falling back to the minimal auto-generated narrative.",
+            )
+            narrative_report = self.narrative_reporter._fallback(
+                style="research_note",
+                asset_name=asset_info.get("asset_name", symbol),
+                asset_class=asset_info.get("asset_class", "unknown"),
+                direction=summary.get("consensus_direction", "NEUTRAL"),
+                confidence=int(round(float(summary.get("confidence") or 0))),
+                excerpts="",
+                sources=[],
+                entities=entities,
+                error="timeout",
+            )
+        except Exception as err:  # noqa: BLE001
+            self._event(
+                "warn",
+                "stage5.6",
+                f"Narrative reporter failed ({type(err).__name__}) — falling back to the minimal narrative.",
+            )
+            narrative_report = self.narrative_reporter._fallback(
+                style="research_note",
+                asset_name=asset_info.get("asset_name", symbol),
+                asset_class=asset_info.get("asset_class", "unknown"),
+                direction=summary.get("consensus_direction", "NEUTRAL"),
+                confidence=int(round(float(summary.get("confidence") or 0))),
+                excerpts="",
+                sources=[],
+                entities=entities,
+                error=str(err)[:120],
+            )
+        self._log(
+            "stage5.6",
+            f"Narrative: style={narrative_report.get('style')} · "
+            f"{len(narrative_report.get('sections', []))} sections · "
+            f"{len(narrative_report.get('sources', []))} sources cited",
+        )
+
+        # Serialize the realtime quote for the client payload. The
+        # dataclass isn't JSON-safe as-is.
+        rt_payload = None
+        if realtime_price is not None:
+            try:
+                rt_payload = {
+                    "price": float(getattr(realtime_price, "price")),
+                    "source": str(getattr(realtime_price, "source", "")),
+                    "fetched_at": float(getattr(realtime_price, "fetched_at", 0.0)),
+                    "symbol": str(getattr(realtime_price, "symbol", symbol)),
+                }
+            except Exception:  # noqa: BLE001
+                rt_payload = None
+
         return {
             "asset_info": asset_info,
             "entities": entities,
@@ -593,6 +761,16 @@ class DebateOrchestrator:
             "data_feeds": data_feeds,
             "agent_research": agent_research_out,
             "convergence_timeline": convergence_timeline,
+            # Anti-hallucination: the live quote the agents were told to anchor on
+            "realtime_price": rt_payload,
+            # User-wired evidence that fed Stage 1.5 briefing
+            "attached_news": attached_news,
+            # Asset-aware section ordering for frontend renderer + export
+            "layout": layout,
+            # Final prose report (news blog / research note / macro brief)
+            # with inline [[agent:id]] and [[src:N]] citations resolved by
+            # the frontend renderer. Replaces the legacy tile grid.
+            "narrative_report": narrative_report,
             # Everything the user should know about what went right/wrong
             "events": self.run_events,
         }

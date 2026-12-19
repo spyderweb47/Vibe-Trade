@@ -134,6 +134,22 @@ class DebateResponse(BaseModel):
     convergence_timeline: List[ConvergenceDataPoint] = []       # per-round sentiment
     intel_briefing: Dict[str, Any] = {}        # full intel briefing
     cross_exam_results: List[Dict[str, Any]] = []  # full cross-exam results
+    # Live tick fetched right before the run — agents were told to
+    # anchor to this price. None when the realtime lookup failed.
+    realtime_price: Optional[Dict[str, Any]] = None
+    # News articles the user wired into the predict_analysis launcher
+    attached_news: List[Dict[str, Any]] = []
+    # Asset-aware section ordering for the frontend renderer + PDF
+    # export. Shape: {sections: [{id, title, priority, emphasis,
+    # rationale}, ...], layout_rationale: str}.
+    layout: Optional[Dict[str, Any]] = None
+    # Asset-class-aware PROSE report that replaces the tile grid.
+    # Shape: {style, title, subtitle, byline,
+    #         sections: [{heading, body_md}, ...],
+    #         sources: [{id, url, title, publisher, via}]}.
+    # body_md uses inline tokens [[agent:<entity_id>]] and [[src:<N>]]
+    # that the frontend renderer resolves against entities + sources.
+    narrative_report: Optional[Dict[str, Any]] = None
     # Errors / timeouts / warnings that fired during the run
     events: List[RunEvent] = []
 
@@ -342,6 +358,9 @@ async def run_debate(request: DebateRequest) -> DebateResponse:
         convergence_timeline=convergence,
         intel_briefing=results.get("intel_briefing", {}),
         cross_exam_results=results.get("cross_exam_results", []),
+        realtime_price=results.get("realtime_price"),
+        attached_news=results.get("attached_news", []),
+        layout=results.get("layout"),
         events=[
             RunEvent(
                 timestamp=e.get("timestamp", ""),

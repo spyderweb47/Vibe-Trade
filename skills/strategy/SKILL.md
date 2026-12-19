@@ -26,9 +26,12 @@ output_tabs:
   - id: trades
     label: Trade List
     component: TradeList
-  - id: pine_script
-    label: Pine Script
-    component: PineScriptPanel
+  # Pine Script tab temporarily hidden. Infrastructure (PineScriptPanel
+  # component + tool calls to script_editor) stays intact — uncomment
+  # below to re-enable once we decide where to surface it.
+  # - id: pine_script
+  #   label: Pine Script
+  #   component: PineScriptPanel
 
 store_slots:
   - backtestResults

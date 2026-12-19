@@ -53,6 +53,9 @@ export function CanvasEdges({ windows }: Props) {
   // count between renders and throw "rendered fewer hooks than
   // expected" when the expand state toggles.
   const expandedWindowId = useStore((s) => s.expandedWindowId);
+  // In-flight port-to-port wire drag. Rendered as a rubber-band
+  // preview line from the source window's output edge to the cursor.
+  const wireDraft = useStore((s) => s.wireDraft);
 
   // Subscribe to the live drag/resize pub/sub. Returns a version
   // number that bumps on every position change — the value isn't
@@ -110,7 +113,28 @@ export function CanvasEdges({ windows }: Props) {
     }
   }
 
-  if (edges.length === 0) return null;
+  // Compute the draft edge (if any) so the rubber-band line renders
+  // alongside the committed edges. When a user is dragging from an
+  // output port, `wireDraft.fromWindowId` is the source window and
+  // `cursorX/Y` track the live pointer position in world coords.
+  let draftEdge: { fromX: number; fromY: number; toX: number; toY: number } | null = null;
+  if (wireDraft) {
+    const src = byId.get(wireDraft.fromWindowId);
+    if (src) {
+      const sp = effective(src);
+      draftEdge = {
+        fromX: sp.x + sp.width,
+        fromY: sp.y + sp.height / 2,
+        toX: wireDraft.cursorX,
+        toY: wireDraft.cursorY,
+      };
+    }
+  }
+
+  // Render when there's any committed edge OR a draft in flight.
+  // Bailing purely on `edges.length === 0` would hide the SVG mid-
+  // drag and you'd lose the visual preview.
+  if (edges.length === 0 && !draftEdge) return null;
 
   return (
     <svg
@@ -185,6 +209,28 @@ export function CanvasEdges({ windows }: Props) {
           </g>
         );
       })}
+
+      {/* Rubber-band preview for the in-flight port-to-port drag.
+          Different style (brighter, solid) so it stands out from
+          committed edges. */}
+      {draftEdge && (() => {
+        const dx = Math.max(48, Math.abs(draftEdge.toX - draftEdge.fromX) * 0.4);
+        const path =
+          `M ${draftEdge.fromX} ${draftEdge.fromY} ` +
+          `C ${draftEdge.fromX + dx} ${draftEdge.fromY} ` +
+          `${draftEdge.toX - dx} ${draftEdge.toY} ` +
+          `${draftEdge.toX} ${draftEdge.toY}`;
+        return (
+          <path
+            d={path}
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth={1.75}
+            strokeOpacity={0.9}
+            markerEnd="url(#canvas-edge-arrow)"
+          />
+        );
+      })()}
     </svg>
   );
 }

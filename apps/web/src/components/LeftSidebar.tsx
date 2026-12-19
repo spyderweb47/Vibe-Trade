@@ -300,7 +300,7 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
       </div>
 
       {/* Playground — separate section/page */}
-      <div className="px-3 pb-3 shrink-0">
+      <div className="px-3 pb-2 shrink-0">
         <button
           onClick={() => setAppMode(appMode === "playground" ? "building" as never : "playground" as never)}
           className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-semibold transition-colors"
@@ -320,6 +320,11 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
           )}
         </button>
       </div>
+
+      {/* Skills picker — drag a skill onto the Canvas or click to drop
+          it at a default position. Each skill becomes a launcher node
+          with an input port for wiring in a chart's data. */}
+      <SkillsDropdown />
 
       {/* Chat history */}
       <div className="px-3 pb-1 shrink-0" style={{ borderTop: "1px solid var(--border-subtle)" }}>
@@ -436,6 +441,110 @@ export function LeftSidebar({ collapsed, onToggle }: Props) {
           }}
           onCancel={() => setDeletingId(null)}
         />
+      )}
+    </div>
+  );
+}
+
+/* ─── Skills dropdown (below Playground) ─────────────────────────────
+   Collapsible list of every loaded skill. Each row can be:
+     • dragged onto the Canvas — the Canvas listens for the
+       "application/x-skill-id" drag type and spawns a launcher at the
+       drop coordinates.
+     • clicked — spawns a launcher at a default (cascade) position.
+   The dropdown itself is closed by default to keep the sidebar
+   compact; opens on click of the header.  */
+function SkillsDropdown() {
+  const skills = useStore((s) => s.skills);
+  const addSkillLauncherWindow = useStore((s) => s.addSkillLauncherWindow);
+  const [open, setOpen] = useState(false);
+
+  const handleDragStart = (e: React.DragEvent, skillId: string) => {
+    e.dataTransfer.setData("application/x-skill-id", skillId);
+    e.dataTransfer.effectAllowed = "copy";
+  };
+
+  const handleClick = (skillId: string) => {
+    addSkillLauncherWindow({ skillId });
+  };
+
+  return (
+    <div className="px-3 pb-3 shrink-0">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[11px] font-semibold transition-colors hover:bg-[var(--surface)]"
+        style={{
+          background: "var(--surface-2)",
+          color: "var(--text-secondary)",
+          border: "1px solid var(--border)",
+        }}
+        aria-expanded={open}
+      >
+        <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+        </svg>
+        <span className="flex-1 text-left">Skills</span>
+        <svg
+          className="h-3 w-3 transition-transform"
+          style={{ transform: open ? "rotate(180deg)" : "none" }}
+          fill="none"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+          strokeWidth={2.5}
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+        </svg>
+      </button>
+
+      {open && (
+        <div
+          className="mt-1.5 flex max-h-60 flex-col overflow-y-auto rounded-lg p-1"
+          style={{ background: "var(--surface-2)", border: "1px solid var(--border-subtle)" }}
+        >
+          {skills.length === 0 && (
+            <div className="px-2 py-2 text-center text-[10px]" style={{ color: "var(--text-muted)" }}>
+              Loading skills...
+            </div>
+          )}
+          {skills.map((s) => (
+            <div
+              key={s.id}
+              draggable
+              onDragStart={(e) => handleDragStart(e, s.id)}
+              onClick={() => handleClick(s.id)}
+              className="group flex cursor-grab items-center gap-2 rounded px-2 py-1.5 transition-colors hover:bg-[var(--surface)] active:cursor-grabbing"
+              title={`Drag onto canvas or click to add — ${s.description || s.name}`}
+            >
+              <span
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold"
+                style={{ background: s.color + "22", color: s.color }}
+              >
+                {s.name.charAt(0).toUpperCase()}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[10px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {s.name}
+                </div>
+                {s.tagline && (
+                  <div className="truncate text-[9px]" style={{ color: "var(--text-muted)" }}>
+                    {s.tagline}
+                  </div>
+                )}
+              </div>
+              {/* Drag handle hint — visible on hover to reinforce draggability */}
+              <svg
+                className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-60"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                style={{ color: "var(--text-muted)" }}
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 8h16M4 12h16M4 16h16" />
+              </svg>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

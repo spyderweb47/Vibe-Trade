@@ -29,9 +29,12 @@ output_tabs:
   - id: pattern_analysis
     label: Pattern Analysis
     component: PatternContent
-  - id: pine_script
-    label: Pine Script
-    component: PineScriptPanel
+  # Pine Script tab temporarily hidden. Infrastructure (PineScriptPanel
+  # component + tool calls to script_editor) stays intact — uncomment
+  # below to re-enable once we decide where to surface it.
+  # - id: pine_script
+  #   label: Pine Script
+  #   component: PineScriptPanel
 
 # Store slots this skill writes to via tool_calls (documentation only).
 store_slots:

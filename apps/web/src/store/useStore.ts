@@ -288,6 +288,36 @@ interface AppState {
     edgeLabel?: string;
   }) => string;
 
+  /** Spawn a user-placed SkillLauncher node (kind="skill_launcher").
+   *  This is the new canvas primitive that lets a user drag a skill
+   *  onto the canvas, wire an input chart into it, and press Run.
+   *  Returns the new window id. */
+  addSkillLauncherWindow: (opts: {
+    skillId: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    sources?: string[];
+  }) => string;
+
+  /** Add / remove / set a window's provenance sources — used by
+   *  interactive port-to-port wiring. Deduplicates automatically so
+   *  the same source can't be added twice to one window. */
+  addWindowSource: (targetId: string, sourceId: string) => void;
+  removeWindowSource: (targetId: string, sourceId: string) => void;
+
+  /** The port-to-port wire currently being dragged (if any). Set by
+   *  the output port's pointerdown, updated on pointermove with the
+   *  current cursor world-coords, and cleared on pointerup. Rendered
+   *  by CanvasEdges as a rubber-band preview line. */
+  wireDraft: {
+    fromWindowId: string;
+    cursorX: number;
+    cursorY: number;
+  } | null;
+  setWireDraft: (draft: { fromWindowId: string; cursorX: number; cursorY: number } | null) => void;
+
   /** Which window is currently expanded to Canvas-fill size. null = no
    *  window expanded. Only one can be expanded at a time; others stay
    *  mounted underneath but are visually hidden. */
@@ -755,9 +785,20 @@ export const useStore = create<AppState>((set, get) => ({
     try {
       const { listSkills } = await import('@/lib/api');
       const skills = await listSkills();
-      set({ skills, skillsLoaded: true });
+      // Client-side filter for temporarily-hidden output tabs. The skills
+      // are served from the backend SkillRegistry which caches SKILL.md at
+      // Python import time, so YAML edits there don't propagate until the
+      // server restarts. This filter guarantees the UI is consistent with
+      // the *current* product intent regardless of backend cache state.
+      // To re-enable pine_script, remove it from HIDDEN_OUTPUT_TAB_IDS below.
+      const HIDDEN_OUTPUT_TAB_IDS = new Set<string>(['pine_script']);
+      const filtered = skills.map((s) => ({
+        ...s,
+        output_tabs: (s.output_tabs || []).filter((t) => !HIDDEN_OUTPUT_TAB_IDS.has(t.id)),
+      }));
+      set({ skills: filtered, skillsLoaded: true });
       // eslint-disable-next-line no-console
-      console.log(`[store] loaded ${skills.length} skills:`, skills.map(s => s.id));
+      console.log(`[store] loaded ${filtered.length} skills:`, filtered.map(s => s.id));
     } catch (err) {
       console.warn('[store] failed to load skills:', err);
       set({ skillsLoaded: true });
@@ -1206,6 +1247,70 @@ export const useStore = create<AppState>((set, get) => ({
     if (snapped) set({ conversations: snapped });
     return wid;
   },
+
+  addSkillLauncherWindow: (opts) => {
+    const wid = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    set((state) => {
+      const zTop = state.chartWindows.reduce((m, w) => Math.max(m, w.zIndex), 0) + 1;
+      const lastW = state.chartWindows[state.chartWindows.length - 1];
+      const x = opts.x ?? (lastW ? Math.min(lastW.x + 32, 400) : 80);
+      const y = opts.y ?? (lastW ? Math.min(lastW.y + 32, 300) : 80);
+      const newWindow: import('@/types').ChartWindow = {
+        id: wid,
+        kind: "skill_launcher",
+        datasetId: null,
+        launcher: { skillId: opts.skillId, status: "idle" },
+        x, y,
+        width: opts.width ?? 300,
+        height: opts.height ?? 180,
+        zIndex: zTop,
+        sources: opts.sources ?? [],
+      };
+      return {
+        chartWindows: [...state.chartWindows, newWindow],
+        focusedWindowId: wid,
+      };
+    });
+    const s = get();
+    const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
+    if (snapped) set({ conversations: snapped });
+    return wid;
+  },
+
+  addWindowSource: (targetId, sourceId) => {
+    if (targetId === sourceId) return; // no self-loops
+    set((state) => {
+      const chartWindows = state.chartWindows.map((w) => {
+        if (w.id !== targetId) return w;
+        const existing = new Set(w.sources ?? []);
+        if (existing.has(sourceId)) return w;
+        existing.add(sourceId);
+        return { ...w, sources: Array.from(existing) };
+      });
+      return { chartWindows };
+    });
+    const s = get();
+    const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
+    if (snapped) set({ conversations: snapped });
+  },
+
+  removeWindowSource: (targetId, sourceId) => {
+    set((state) => ({
+      chartWindows: state.chartWindows.map((w) =>
+        w.id === targetId
+          ? { ...w, sources: (w.sources ?? []).filter((s) => s !== sourceId) }
+          : w,
+      ),
+    }));
+    const s = get();
+    const snapped = _snapshotLiveStateInto(s, s.activeConversationId);
+    if (snapped) set({ conversations: snapped });
+  },
+
+  wireDraft: null,
+  setWireDraft: (draft) => set({ wireDraft: draft }),
 
   expandedWindowId: null,
   setExpandedWindowId: (id) => {

@@ -86,11 +86,15 @@ export function Chart({
   const setChartFocusForDataset = useStore((s) => s.setChartFocusForDataset);
   // Resolve which focus this Chart instance should listen to. In the
   // multi-chart Canvas each ChartWindow passes its own datasetId so
-  // navigations only apply to the right chart. When no datasetId is
-  // passed (legacy single-chart mode) we fall back to global focus.
-  const resolvedFocus = datasetId && chartFocusByDataset[datasetId]
-    ? chartFocusByDataset[datasetId]
-    : (!datasetId ? chartFocus : null);
+  // per-dataset focus (set e.g. from the pattern-matches list or
+  // HistoricNewsTab) targets only the matching chart. When no
+  // per-dataset focus is set, fall back to the GLOBAL chartFocus so
+  // navigations from surfaces that don't know the dataset (like
+  // TradeList clicking into a backtest trade) still reach every
+  // chart. Legacy single-chart mode (no datasetId) also reads global.
+  const resolvedFocus = datasetId
+    ? (chartFocusByDataset[datasetId] ?? chartFocus)
+    : chartFocus;
   const activeDrawingTool = useStore((s) => s.activeDrawingTool);
   const setActiveDrawingTool = useStore((s) => s.setActiveDrawingTool);
   const datasets = useStore((s) => s.datasets);
@@ -398,10 +402,25 @@ export function Chart({
     const isPlayground = appModeTop === "playground";
     const candleCount = isPlayground ? Math.min(playgroundCursor + 1, data.length) : data.length;
     const candleData: CandlestickData<Time>[] = [];
+    // Helper: a bar is renderable only if every OHLC field is a
+    // finite number AND time is set. Datasets with weekend / market-
+    // closed gaps occasionally arrive with `close: null`, which makes
+    // lightweight-charts assert ("Candlestick series item data value
+    // of close must be a number, got=object, value=null"). Skipping
+    // those rows is safer than fabricating closes.
+    const isRenderableBar = (bar: typeof data[number] | undefined): boolean => {
+      if (!bar || bar.time == null) return false;
+      const o = bar.open, h = bar.high, l = bar.low, c = bar.close;
+      return (
+        typeof o === "number" && Number.isFinite(o) &&
+        typeof h === "number" && Number.isFinite(h) &&
+        typeof l === "number" && Number.isFinite(l) &&
+        typeof c === "number" && Number.isFinite(c)
+      );
+    };
     for (let i = 0; i < candleCount; i++) {
       const bar = data[i];
-      // Defensive: skip undefined/malformed bars (sparse arrays, time-less rows)
-      if (!bar || bar.time == null) continue;
+      if (!isRenderableBar(bar)) continue;
       candleData.push({
         time: bar.time as Time,
         open: bar.open,
@@ -431,7 +450,7 @@ export function Chart({
       const upperBound = Math.min(playgroundCursor, data.length - 1);
       for (let i = prevCursor + 1; i <= upperBound; i++) {
         const bar = data[i];
-        if (!bar || bar.time == null) continue;
+        if (!isRenderableBar(bar)) continue;
         seriesRef.current.update({
           time: bar.time as Time,
           open: bar.open,
@@ -453,7 +472,7 @@ export function Chart({
         const volumeData: { time: Time; value: number; color: string }[] = [];
         for (let i = 0; i < candleCount; i++) {
           const bar = data[i];
-          if (!bar || bar.time == null) continue;
+          if (!isRenderableBar(bar)) continue;
           volumeData.push({
             time: bar.time as Time,
             value: bar.volume ?? 0,
@@ -935,22 +954,73 @@ export function Chart({
     prevDrawingCountRef.current = storeDrawings.length;
   }, [storeDrawings]);
 
-  // Zoom chart to focused time range (from clicking a pattern row).
-  // Per-dataset focus wins over global focus — see resolvedFocus above.
+  // Zoom chart to focused time range (from clicking a pattern row,
+  // a news marker, or a trade row). Per-dataset focus wins over global
+  // focus — see resolvedFocus above.
+  //
+  // We use `setVisibleLogicalRange` (bar-index based) instead of
+  // `setVisibleRange` (time based) because lightweight-charts clamps
+  // time ranges to the data's first/last bar — so a trade near the
+  // start or end of the dataset ends up pinned to an edge instead of
+  // being centered. Logical ranges allow negative / past-the-end
+  // values, which render as blank space on that side and let the
+  // focused region sit dead-center in the viewport regardless of
+  // where it falls in the timeline.
   useEffect(() => {
-    if (!resolvedFocus || !chartRef.current) return;
+    if (!resolvedFocus || !chartRef.current || data.length === 0) return;
     const ts = chartRef.current.timeScale();
-    ts.setVisibleRange({
-      from: resolvedFocus.startTime as unknown as Time,
-      to: resolvedFocus.endTime as unknown as Time,
+
+    // Binary-search the data array for the bars nearest the focus
+    // start/end. The data is time-ordered ascending so this is O(log n).
+    // `barTime` returns NaN for null/missing rows; the comparison below
+    // treats NaN as "skip" (NaN < x === false, so the search drifts
+    // past the bad row instead of wedging on it).
+    const t0 = resolvedFocus.startTime;
+    const t1 = resolvedFocus.endTime;
+    const barTime = (i: number): number => {
+      const bar = data[i];
+      if (!bar || bar.time == null) return NaN;
+      const t = bar.time;
+      const n = typeof t === "string" ? Number(t) : (t as number);
+      return Number.isFinite(n) ? n : NaN;
+    };
+    const lowerBound = (target: number): number => {
+      let lo = 0, hi = data.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const v = barTime(mid);
+        // NaN comparisons are always false → fall through to `else`,
+        // which advances the upper half. Equivalent to "skip this row".
+        if (Number.isFinite(v) && v < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const startIdx = lowerBound(t0);
+    const endIdx = Math.min(lowerBound(t1), data.length - 1);
+
+    // Center on the midpoint of the focused region, in bars. We give
+    // the focus ~30% of the viewport width (≈ 3.3× the focus span on
+    // each side), with a sensible minimum so very short trades still
+    // have readable context around them.
+    const midIdx = (startIdx + endIdx) / 2;
+    const focusBars = Math.max(endIdx - startIdx, 1);
+    const halfSpan = Math.max(focusBars * 1.65, 30);
+
+    ts.setVisibleLogicalRange({
+      from: midIdx - halfSpan,
+      to: midIdx + halfSpan,
     });
-    // Clear whichever slot we read from so clicking the same row again works
-    if (datasetId) {
+
+    // Clear whichever slot we ACTUALLY read from so clicking the same
+    // row again re-fires the effect. If per-dataset was set we consumed
+    // that; otherwise the source must have been global.
+    if (datasetId && chartFocusByDataset[datasetId]) {
       setChartFocusForDataset(datasetId, null);
     } else {
       setChartFocus(null);
     }
-  }, [resolvedFocus, setChartFocus, setChartFocusForDataset, datasetId]);
+  }, [resolvedFocus, setChartFocus, setChartFocusForDataset, datasetId, chartFocusByDataset, data]);
 
   // Render trade position boxes from strategy backtest
   const plottedTrades = useStore((s) => s.plottedTrades);

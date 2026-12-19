@@ -38,14 +38,16 @@ export function TradeList() {
       setPlottedTrades(wasExpanded ? [] : [trade]);
     }
 
-    // Zoom chart to trade
+    // Zoom chart to trade. Send the RAW entry→exit range — the
+    // Chart component centers the focus region in the viewport via
+    // setVisibleLogicalRange, adding its own breathing room, so any
+    // padding we'd add here would just double-zoom-out and shrink
+    // the trade into an invisible sliver.
     if (!wasExpanded) {
       const startT = typeof trade.entryTime === "string" ? Number(trade.entryTime) : trade.entryTime;
       const endT = typeof trade.exitTime === "string" ? Number(trade.exitTime) : trade.exitTime;
       if (startT && endT) {
-        const duration = endT - startT;
-        const pad = Math.max(duration * 2, 86400 * 3);
-        setChartFocus({ startTime: startT - pad, endTime: endT + pad });
+        setChartFocus({ startTime: startT, endTime: endT });
       }
     }
   };

@@ -6,6 +6,8 @@ import { Rnd } from "react-rnd";
 import { useStore } from "@/store/useStore";
 import { Chart } from "@/components/Chart";
 import { NewsArticleWindow } from "./NewsArticleWindow";
+import { SkillLauncherWindow } from "./SkillLauncherWindow";
+import { WindowPorts } from "./WindowPorts";
 import { SKILL_OUTPUT_COMPONENTS } from "@/components/BottomPanel";
 import { setLiveCanvasPos, clearLiveCanvasPos } from "./liveCanvasPositions";
 import { CanvasOverlayContext } from "./Canvas";
@@ -163,8 +165,17 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
   const effectiveWidth = w.width > 0 ? w.width : Math.max(600, canvasBounds.width * 0.8);
   const effectiveHeight = w.height > 0 ? w.height : Math.max(400, canvasBounds.height * 0.7);
 
+  // Launcher title comes from the skill catalog so it reads the user's
+  // selection ("Pattern Skill", "Strategy Skill") rather than the
+  // generic "Window" fallback.
+  const skills = useStore((s) => s.skills);
+  const launcherSkill = kind === "skill_launcher"
+    ? skills.find((s) => s.id === w.launcher?.skillId)
+    : undefined;
+
   const title = w.title
     || (kind === "news" ? w.newsItem?.source ? `${w.newsItem.source} · ${w.newsItem.headline.slice(0, 60)}` : "News" : undefined)
+    || (kind === "skill_launcher" ? (launcherSkill?.name ?? "Skill") : undefined)
     || ds?.metadata?.symbol
     || ds?.name
     || (kind === "chart" ? "Empty chart" : "Window");
@@ -264,12 +275,19 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
   }
 
   // Windowed path — the normal Rnd-wrapped floating window.
+  // A thin `relative` wrapper anchors the input/output port handles
+  // to the window's own coordinate space so they hang off the edges
+  // at ±8px without being clipped by the body's overflow-hidden.
+  const minLauncherW = 280;
+  const minLauncherH = 160;
+  const minW = kind === "skill_launcher" ? minLauncherW : 320;
+  const minH = kind === "skill_launcher" ? minLauncherH : 220;
   return (
     <Rnd
       size={{ width: effectiveWidth, height: effectiveHeight }}
       position={{ x: w.x, y: w.y }}
-      minWidth={320}
-      minHeight={220}
+      minWidth={minW}
+      minHeight={minH}
       scale={canvasScale}
       dragHandleClassName="chart-window-drag-handle"
       onDrag={onDrag}
@@ -283,7 +301,10 @@ export function ChartWindow({ window: w, focused, canvasBounds, canvasScale = 1 
         topRight: true, bottomRight: true, bottomLeft: true, topLeft: true,
       }}
     >
-      {windowBody}
+      <div className="relative h-full w-full">
+        {windowBody}
+        <WindowPorts window={w} canvasScale={canvasScale ?? 1} />
+      </div>
     </Rnd>
   );
 }
@@ -420,7 +441,7 @@ function WindowTitleBar({
 
 type Dataset = { id: string; name: string; metadata: Record<string, unknown> };
 interface WindowBodyProps {
-  kind: "chart" | "news" | "skill";
+  kind: "chart" | "news" | "skill" | "skill_launcher";
   w: ChartWindowType;
   data: { time: string | number; open: number; high: number; low: number; close: number; volume?: number }[];
   patternMatches: Parameters<typeof Chart>[0]["patternMatches"];
@@ -445,6 +466,9 @@ function WindowBody({ kind, w, data, patternMatches, appMode }: WindowBodyProps)
         <Cmp />
       </div>
     );
+  }
+  if (kind === "skill_launcher") {
+    return <SkillLauncherWindow window={w} />;
   }
   // Default: chart
   if (w.datasetId && data.length > 0) {

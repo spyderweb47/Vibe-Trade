@@ -171,11 +171,43 @@ def _fetch_yfinance(symbol: str, interval: str, limit: int) -> Dict[str, Any]:
     else:
         period = "max"
 
+    # yfinance's Yahoo endpoint is flaky on first contact — a fresh
+    # process routinely gets "possibly delisted; no price data found"
+    # on the first call and then succeeds on retry (Yahoo's rate /
+    # cookie handshake). We retry with escalating `period` on empty
+    # responses before giving up, so dashboard widgets don't bubble
+    # 400s to the UI for symbols that are perfectly tradable.
+    import time as _time
     ticker = yf.Ticker(symbol)
-    df = ticker.history(period=period, interval=yf_interval, auto_adjust=False)
+    # Escalation ladder: start with the computed period, then widen.
+    # Widening sometimes unblocks weekend / holiday symbols too (if
+    # today has no bar yet, pulling 5d still returns Friday's close).
+    ladders = [period]
+    if period not in ("5d", "1mo", "3mo"):
+        for extra in ("5d", "1mo", "3mo"):
+            if extra not in ladders:
+                ladders.append(extra)
+    df = None
+    last_err: Exception | None = None
+    for attempt, p in enumerate(ladders):
+        try:
+            df = ticker.history(period=p, interval=yf_interval, auto_adjust=False)
+            if df is not None and not df.empty:
+                break
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            df = None
+        # Small backoff between retries so we don't hammer Yahoo
+        if attempt < len(ladders) - 1:
+            _time.sleep(0.4 * (attempt + 1))
 
-    if df.empty:
-        raise ValueError(f"yfinance returned no bars for {symbol} ({yf_interval})")
+    if df is None or df.empty:
+        hint = f" ({type(last_err).__name__}: {last_err})" if last_err else ""
+        raise ValueError(
+            f"yfinance returned no bars for {symbol} ({yf_interval}) "
+            f"after {len(ladders)} attempts across periods "
+            f"{ladders}{hint}"
+        )
 
     # Trim to the most recent `limit` bars
     if len(df) > limit:

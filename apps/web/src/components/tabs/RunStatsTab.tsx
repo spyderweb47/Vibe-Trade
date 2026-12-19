@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useStore } from "@/store/useStore";
+import { NarrativeReport } from "./NarrativeReport";
 
 /**
  * Full pipeline dashboard: consensus, price targets, key arguments,
@@ -218,6 +219,27 @@ export function RunStatsTab() {
       );
       y += 8;
 
+      // Realtime price banner — sits ABOVE consensus so the reader's
+      // first anchor is the actual market price, not the LLM's call.
+      if (debate.realtimePrice) {
+        const rt = debate.realtimePrice;
+        setFill(ACCENT);
+        pdf.rect(margin, y, contentW, 18, "F");
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(13);
+        pdf.setTextColor(255, 255, 255);
+        pdf.text(
+          `CURRENT PRICE: $${Number(rt.price).toLocaleString(undefined, { maximumFractionDigits: 4 })}  (${rt.symbol})`,
+          margin + 5, y + 8,
+        );
+        pdf.setFontSize(9);
+        pdf.text(
+          `Pinned for the run · source: ${rt.source} · fetched ${new Date((rt.fetched_at || 0) * 1000).toLocaleString()}`,
+          margin + 5, y + 14,
+        );
+        y += 22;
+      }
+
       // Consensus banner
       const dirRgb = summary.consensusDirection === "BULLISH" ? BULL : summary.consensusDirection === "BEARISH" ? BEAR : ACCENT;
       setFill(dirRgb);
@@ -230,51 +252,392 @@ export function RunStatsTab() {
       pdf.text(`${summary.confidence.toFixed(0)}% confidence`, margin + 5, y + 18);
       y += 26;
 
-      // ─── Trade Recommendation ──────────────────────────────────
-      if (rec.action || summary.priceTargets) {
-        addHeading("Trade Recommendation");
-        if (rec.action) addKV("Action", String(rec.action).toUpperCase(), dirRgb);
-        if (rec.entry != null) addKV("Entry", `$${Number(rec.entry).toLocaleString()}`);
-        if (rec.stop != null) addKV("Stop Loss", `$${Number(rec.stop).toLocaleString()}`, BEAR);
-        if (rec.target != null) addKV("Target", `$${Number(rec.target).toLocaleString()}`, BULL);
-        if (rec.position_size_pct != null) addKV("Position Size", `${String(rec.position_size_pct)}%`);
+      // Layout note — surfaces WHY this report is structured this
+      // particular way for THIS asset class (asset-aware ordering).
+      if (debate.layout?.layout_rationale) {
+        pdf.setFont("helvetica", "italic");
+        pdf.setFontSize(8);
+        pdf.setTextColor(120, 120, 120);
+        const rLines = pdf.splitTextToSize(
+          `Layout: ${debate.layout.layout_rationale}`,
+          contentW,
+        );
+        for (const line of rLines.slice(0, 4)) {
+          pdf.text(line, margin, y);
+          y += 4;
+        }
+        y += 3;
+      }
 
-        if (summary.priceTargets) {
-          addSubheading("Price Targets");
+      // ─── Narrative report (prose) ──────────────────────────────
+      // The user-facing version of the report. Emitted BEFORE the
+      // structured tiles so the PDF reads like an article rather
+      // than a data dump. Citations are linearized: [[agent:id]]
+      // becomes "Name" (plain text) and [[src:N]] becomes "[N]"
+      // with the bibliography at the tail of the PDF.
+      const narrative = debate.narrativeReport;
+      if (narrative && narrative.sections?.length) {
+        const entityNameById = new Map<string, string>();
+        for (const e of debate.entities) entityNameById.set(e.id, e.name);
+
+        const renderNarrativeText = (md: string): string => {
+          // Agents → their name; sources → "[N]" footnote
+          return md
+            .replace(/\[\[agent:([^\]]+)\]\]/g, (_, id) => entityNameById.get(id) || `[${id}]`)
+            .replace(/\[\[src:(\d+)\]\]/g, "[$1]");
+        };
+
+        // Banner label: style-specific
+        const styleLabel: Record<string, string> = {
+          news_blog: "News Analysis",
+          research_note: "Research Note",
+          macro_brief: "Macro Brief",
+          policy_brief: "Policy Brief",
+        };
+        const label = styleLabel[narrative.style] || "Report";
+
+        // Section label pill
+        ensureSpace(12);
+        setText(ACCENT);
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(8);
+        pdf.text(label.toUpperCase(), margin, y + 3);
+        y += 5;
+
+        // Title
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(16);
+        setText(TEXT);
+        const titleLines = pdf.splitTextToSize(narrative.title, contentW) as string[];
+        for (const line of titleLines) {
+          ensureSpace(7);
+          pdf.text(line, margin, y + 5);
+          y += 6.5;
+        }
+
+        // Subtitle
+        if (narrative.subtitle) {
+          pdf.setFont("helvetica", "normal");
+          pdf.setFontSize(10);
+          setText(MUTED);
+          const subLines = pdf.splitTextToSize(narrative.subtitle, contentW) as string[];
+          for (const line of subLines) {
+            ensureSpace(4.5);
+            pdf.text(line, margin, y + 3);
+            y += 4.2;
+          }
+        }
+        // Byline
+        if (narrative.byline) {
+          pdf.setFont("helvetica", "italic");
+          pdf.setFontSize(8.5);
+          setText(MUTED);
+          pdf.text(narrative.byline, margin, y + 3);
+          y += 5;
+        }
+        y += 2;
+
+        // Sections
+        for (const section of narrative.sections) {
+          addHeading(section.heading);
+          // Split the body on blank lines → one paragraph per chunk
+          const paragraphs = section.body_md.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+          for (const p of paragraphs) {
+            addParagraph(renderNarrativeText(p));
+            y += 1;
+          }
+        }
+        y += 2;
+      }
+
+      // ─── Layout-driven section emitters ────────────────────────
+      // The LayoutDesigner agent (Stage 5.5 in the backend) produces
+      // a per-asset-class section ordering — e.g. crypto leads with
+      // catalysts + tokenomics, equities with fundamentals, commodities
+      // with macro/geopolitics. We honour that order here by registering
+      // each section as a closure keyed by slot id and iterating
+      // `debate.layout.sections`. Sections that aren't referenced by
+      // the layout are skipped; the "cover", "realtime_price banner"
+      // and "consensus banner" above are always shown because they
+      // are page-header chrome rather than content.
+      const emitters: Record<string, () => void> = {
+        // realtime_price + consensus already rendered as the banners
+        // above. Map these slot ids to no-ops so the LayoutDesigner
+        // can request them in the spec without double-printing.
+        realtime_price: () => { /* shown as the orange banner above */ },
+        consensus: () => { /* shown as the directional banner above */ },
+
+        attached_news: () => {
+          if (!debate.attachedNews?.length) return;
+          addHeading(`Attached News (${debate.attachedNews.length})`);
+          for (const n of debate.attachedNews.slice(0, 12)) {
+            const head = n.title || "(untitled)";
+            const meta = [n.source, n.published_at].filter(Boolean).join(" · ");
+            addBullet(meta ? `${head} — ${meta}` : head);
+            if (n.summary) addBullet(`  ${n.summary.slice(0, 220)}`);
+            if (n.url) addBullet(`  ${n.url}`);
+          }
+        },
+
+        trade_plan: () => {
+          if (!rec.action) return;
+          addHeading("Trade Plan");
+          addKV("Action", String(rec.action).toUpperCase(), dirRgb);
+          if (rec.entry != null) addKV("Entry", `$${Number(rec.entry).toLocaleString()}`);
+          if (rec.stop != null) addKV("Stop Loss", `$${Number(rec.stop).toLocaleString()}`, BEAR);
+          if (rec.target != null) addKV("Target", `$${Number(rec.target).toLocaleString()}`, BULL);
+          if (rec.position_size_pct != null) addKV("Position Size", `${String(rec.position_size_pct)}%`);
+        },
+
+        price_targets: () => {
+          if (!summary.priceTargets) return;
+          addHeading("Price Targets");
           addKV("Low", `$${Number(summary.priceTargets.low).toLocaleString()}`, BEAR);
           addKV("Mid", `$${Number(summary.priceTargets.mid).toLocaleString()}`);
           addKV("High", `$${Number(summary.priceTargets.high).toLocaleString()}`, BULL);
-        }
-      }
+        },
 
-      // ─── Key Arguments ────────────────────────────────────────
+        catalysts: () => {
+          // Stage-1.5 intel briefing carries upcoming key events and
+          // data points — those ARE the catalysts. Standalone section
+          // for asset classes (crypto / equities) where they lead.
+          const events = brief?.keyEvents || [];
+          const points = brief?.dataPoints || [];
+          if (events.length === 0 && points.length === 0) return;
+          addHeading("Active Catalysts");
+          if (events.length) {
+            addSubheading("Upcoming Events");
+            events.forEach((e) => addBullet(e));
+          }
+          if (points.length) {
+            addSubheading("Key Data Points");
+            points.forEach((d) => addBullet(d));
+          }
+        },
+
+        fundamentals: () => {
+          // Reuse the bull-case / bear-case research as a fundamentals
+          // proxy — the IntelligenceGatherer pulls earnings, supply
+          // facts, and macro into these arrays.
+          if (!brief?.bullCase?.length && !brief?.bearCase?.length) return;
+          addHeading("Fundamentals");
+          if (brief.bullCase?.length) {
+            addSubheading("Bull Case");
+            brief.bullCase.forEach((b) => addBullet(b));
+          }
+          if (brief.bearCase?.length) {
+            addSubheading("Bear Case");
+            brief.bearCase.forEach((b) => addBullet(b));
+          }
+        },
+
+        macro: () => {
+          if (!marketContext) return;
+          addHeading("Macro Context");
+          if (marketContext.marketRegime) addKV("Market Regime", marketContext.marketRegime, dirRgb);
+          if (marketContext.keyThemes?.length) {
+            addSubheading("Key Themes");
+            marketContext.keyThemes.forEach((t) => addBullet(t));
+          }
+          if (marketContext.riskEvents?.length) {
+            addSubheading("Risk Events");
+            marketContext.riskEvents.forEach((r) => addBullet(r));
+          }
+        },
+
+        intel_briefing: () => {
+          if (!brief || (!brief.executiveSummary && !brief.bullCase?.length && !brief.bearCase?.length)) return;
+          addHeading("Intelligence Briefing");
+          if (brief.executiveSummary) {
+            addSubheading("Executive Summary");
+            addParagraph(brief.executiveSummary);
+          }
+          if (brief.sentimentReading) {
+            addKV("Market Sentiment", brief.sentimentReading, dirRgb);
+          }
+          if (brief.bullCase?.length) {
+            addSubheading("Bull Case");
+            brief.bullCase.forEach((b) => addBullet(b));
+          }
+          if (brief.bearCase?.length) {
+            addSubheading("Bear Case");
+            brief.bearCase.forEach((b) => addBullet(b));
+          }
+          if (brief.keyEvents?.length) {
+            addSubheading("Upcoming Key Events");
+            brief.keyEvents.forEach((e) => addBullet(e));
+          }
+          if (brief.dataPoints?.length) {
+            addSubheading("Key Data Points");
+            brief.dataPoints.forEach((d) => addBullet(d));
+          }
+        },
+
+        risk_factors: () => {
+          if (!summary.riskFactors?.length) return;
+          addHeading("Risk Factors");
+          summary.riskFactors.forEach((r) => addBullet(r));
+        },
+
+        dissenting_views: () => {
+          if (!summary.dissentingViews?.length) return;
+          addHeading("Dissenting Views");
+          summary.dissentingViews.forEach((v) => addBullet(v));
+        },
+
+        convergence_timeline: () => {
+          if (!timeline.length) return;
+          addHeading("Sentiment Convergence Timeline");
+          addParagraph("Weighted average sentiment at the end of each round (positive = bullish, negative = bearish):");
+          timeline.forEach((pt) => {
+            const sc = pt.sentiment > 0.2 ? BULL : pt.sentiment < -0.2 ? BEAR : MUTED;
+            const label = pt.sentiment > 0 ? `+${(pt.sentiment * 100).toFixed(1)}%` : `${(pt.sentiment * 100).toFixed(1)}%`;
+            addKV(`Round ${pt.round}`, label, sc);
+          });
+        },
+
+        cross_examination: () => {
+          if (!includeThread || !crossExam.length) return;
+          addHeading(`Cross-Examination (${crossExam.length} agents)`);
+          crossExam.forEach((ex, i) => {
+            if (i > 0) addDivider();
+            ensureSpace(8);
+            pdf.setFont("helvetica", "bold");
+            pdf.setFontSize(10.5);
+            setText(TEXT);
+            pdf.text(ex.entityName || "(unknown)", margin, y + 3);
+            pdf.setFont("helvetica", "normal");
+            pdf.setFontSize(8.5);
+            setText(ACCENT);
+            if (ex.entityRole) pdf.text(ex.entityRole, margin + 65, y + 3);
+            const convColor =
+              ex.convictionChange === "reversed" ? BEAR :
+              ex.convictionChange === "weakened" ? BEAR :
+              ex.convictionChange === "strengthened" ? BULL :
+              MUTED;
+            pdf.setFont("helvetica", "bold");
+            pdf.setFontSize(8);
+            setText(convColor);
+            pdf.text(String(ex.convictionChange || "unchanged").toUpperCase(), pageW - margin - 30, y + 3);
+            y += 6;
+            if (ex.question) {
+              addSubheading("Question");
+              addParagraph(ex.question);
+            }
+            if (ex.response) {
+              addSubheading("Response");
+              addParagraph(ex.response);
+            }
+            if (ex.newSentiment != null) {
+              const sc = ex.newSentiment > 0.2 ? BULL : ex.newSentiment < -0.2 ? BEAR : MUTED;
+              addKV("New Sentiment", `${(ex.newSentiment * 100).toFixed(0)}%`, sc);
+            }
+          });
+        },
+
+        agent_research_trail: () => {
+          if (totalResearchQueries === 0) return;
+          addHeading(`Agent Research Trail (${totalResearchQueries} queries)`);
+          addParagraph(`${Object.keys(agentResearch).length} agents performed iterative research, averaging ${(totalResearchQueries / Object.keys(agentResearch).length).toFixed(1)} queries each.`);
+          Object.entries(agentResearch).forEach(([entityId, findings]) => {
+            if (!findings?.length) return;
+            const entity = debate.entities.find((e) => e.id === entityId);
+            const entityName = entity?.name || entityId;
+            ensureSpace(8);
+            y += 2;
+            pdf.setFont("helvetica", "bold");
+            pdf.setFontSize(10);
+            setText(TEXT);
+            pdf.text(`${entityName}`, margin, y + 3);
+            pdf.setFont("helvetica", "normal");
+            pdf.setFontSize(8.5);
+            setText(MUTED);
+            pdf.text(`${findings.length} queries`, pageW - margin - 25, y + 3);
+            y += 5;
+            findings.forEach((f, idx) => {
+              const header = `#${f.iteration || idx + 1}  [${f.tool}]  "${f.query}"`;
+              pdf.setFont("helvetica", "bold");
+              pdf.setFontSize(8.5);
+              setText(ACCENT);
+              const hLines = pdf.splitTextToSize(header, contentW - 4) as string[];
+              for (const hl of hLines) {
+                ensureSpace(3.8);
+                pdf.text(hl, margin + 3, y + 2.5);
+                y += 3.8;
+              }
+              if (f.reasoning) {
+                pdf.setFont("helvetica", "italic");
+                setText(MUTED);
+                const rLines = pdf.splitTextToSize(`Reasoning: ${f.reasoning}`, contentW - 6) as string[];
+                for (const rl of rLines) {
+                  ensureSpace(3.5);
+                  pdf.text(rl, margin + 5, y + 2.5);
+                  y += 3.5;
+                }
+              }
+              if (f.result) {
+                pdf.setFont("helvetica", "normal");
+                setText(TEXT);
+                const rLines = pdf.splitTextToSize(f.result.slice(0, 600), contentW - 6) as string[];
+                for (const rl of rLines) {
+                  ensureSpace(3.8);
+                  pdf.text(rl, margin + 5, y + 2.5);
+                  y += 3.8;
+                }
+              }
+              y += 1;
+            });
+          });
+        },
+
+        debate_thread: () => {
+          // Full thread is heavy and only emitted on the includeThread
+          // path. Placed at the very end of the layout-driven section
+          // loop because it's the longest part of the export.
+          if (!includeThread || !debate.thread?.length) return;
+          // Defer to the existing block that renders below — we
+          // mark it as "emitted by layout" with a no-op header so it
+          // can render once at the bottom; the real emission happens
+          // in the opt-in tail outside this loop.
+        },
+      };
+
+      // Resolve the layout. If the LayoutDesigner returned a spec,
+      // use its order. Otherwise fall back to a sensible default that
+      // mirrors the pre-LayoutDesigner export order.
+      const FALLBACK_ORDER: string[] = [
+        "attached_news",
+        "trade_plan",
+        "price_targets",
+        "fundamentals",
+        "intel_briefing",
+        "risk_factors",
+        "dissenting_views",
+        "macro",
+        "convergence_timeline",
+        "agent_research_trail",
+        "cross_examination",
+      ];
+      const layoutOrder: string[] = (debate.layout?.sections || [])
+        .slice()
+        .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+        .map((s) => s.id);
+      const orderIds = layoutOrder.length > 0 ? layoutOrder : FALLBACK_ORDER;
+
+      // Always emit Key Arguments + Conviction Shifts as a "consensus
+      // detail" block right after the consensus banner, regardless of
+      // layout — they are the answer to the report's headline question.
       if (summary.keyArguments?.length) {
-        addHeading("Key Arguments (Debate)");
+        addHeading("Key Arguments");
         summary.keyArguments.forEach((a) => addBullet(a));
       }
-
-      // ─── Dissenting Views ─────────────────────────────────────
-      if (summary.dissentingViews?.length) {
-        addHeading("Dissenting Views");
-        summary.dissentingViews.forEach((v) => addBullet(v));
-      }
-
-      // ─── Risk Factors ─────────────────────────────────────────
-      if (summary.riskFactors?.length) {
-        addHeading("Risk Factors");
-        summary.riskFactors.forEach((r) => addBullet(r));
-      }
-
-      // ─── Conviction Shifts ────────────────────────────────────
       if (convictionShifts.length) {
         addHeading("Conviction Shifts During Debate");
         convictionShifts.forEach((s) => addBullet(s));
       }
 
-      // ─── Run Warnings / Errors ─────────────────────────────────
-      // If anything unusual happened during the run (agent timeouts,
-      // cross-exam failure, etc.), surface it here so the reader knows
-      // what the numbers were computed from.
+      // Emit run warnings near the top so the reader knows the data's
+      // provenance before scanning the rest.
       if (errorEvents.length > 0 || warnEvents.length > 0) {
         addHeading(
           `Run Warnings (${errorEvents.length} error${errorEvents.length === 1 ? "" : "s"}, ${warnEvents.length} warning${warnEvents.length === 1 ? "" : "s"})`,
@@ -289,75 +652,15 @@ export function RunStatsTab() {
         });
       }
 
-      // ─── Intelligence Briefing ────────────────────────────────
-      if (brief && (brief.executiveSummary || brief.bullCase?.length || brief.bearCase?.length)) {
-        addHeading("Intelligence Briefing (Stage 1.5)");
-
-        if (brief.executiveSummary) {
-          addSubheading("Executive Summary");
-          addParagraph(brief.executiveSummary);
-        }
-        if (brief.sentimentReading) {
-          addKV("Market Sentiment", brief.sentimentReading, dirRgb);
-        }
-        if (brief.bullCase?.length) {
-          addSubheading("Bull Case");
-          brief.bullCase.forEach((b) => addBullet(b));
-        }
-        if (brief.bearCase?.length) {
-          addSubheading("Bear Case");
-          brief.bearCase.forEach((b) => addBullet(b));
-        }
-        if (brief.keyEvents?.length) {
-          addSubheading("Upcoming Key Events");
-          brief.keyEvents.forEach((e) => addBullet(e));
-        }
-        if (brief.dataPoints?.length) {
-          addSubheading("Key Data Points");
-          brief.dataPoints.forEach((d) => addBullet(d));
-        }
+      // Iterate the resolved layout, emitting each known slot. Unknown
+      // slots are silently skipped — the LayoutDesigner is allowed to
+      // hallucinate ids without breaking the pipeline.
+      for (const slotId of orderIds) {
+        const emit = emitters[slotId];
+        if (emit) emit();
       }
 
-      // ─── Market Context ───────────────────────────────────────
-      if (marketContext) {
-        addHeading("Market Context (Stage 1)");
-        if (marketContext.marketRegime) addKV("Market Regime", marketContext.marketRegime, dirRgb);
-        if (marketContext.volumeAnalysis) addKV("Volume Analysis", marketContext.volumeAnalysis);
-        if (marketContext.keyPriceLevels) {
-          const kpl = marketContext.keyPriceLevels;
-          if (kpl.strongResistance?.length) {
-            addKV("Strong Resistance", kpl.strongResistance.map((n) => `$${Number(n).toLocaleString()}`).join(", "), BEAR);
-          }
-          if (kpl.strongSupport?.length) {
-            addKV("Strong Support", kpl.strongSupport.map((n) => `$${Number(n).toLocaleString()}`).join(", "), BULL);
-          }
-          if (kpl.recentPivot != null) addKV("Recent Pivot", String(kpl.recentPivot));
-        }
-        if (marketContext.technicalSignals?.length) {
-          addSubheading("Technical Signals");
-          marketContext.technicalSignals.forEach((s) => addBullet(s));
-        }
-        if (marketContext.keyThemes?.length) {
-          addSubheading("Key Themes");
-          marketContext.keyThemes.forEach((t) => addBullet(t));
-        }
-        if (marketContext.riskEvents?.length) {
-          addSubheading("Risk Events");
-          marketContext.riskEvents.forEach((r) => addBullet(r));
-        }
-      }
-
-      // ─── Data Feeds ───────────────────────────────────────────
-      const feedEntries = Object.entries(dataFeeds).filter(([, v]) => !!v);
-      if (feedEntries.length) {
-        addHeading("Data Feeds");
-        feedEntries.forEach(([key, value]) => {
-          addSubheading(key.replace(/_/g, " "));
-          addParagraph(String(value));
-        });
-      }
-
-      // ─── Raw Research Findings ────────────────────────────────
+      // ─── Raw Research Findings (always at end if present) ─────
       if (brief?.rawFindings) {
         const rf = brief.rawFindings;
         const any = rf.recentNews || rf.marketAnalysis || rf.regulatory || rf.technicalIndicators || rf.keyLevels;
@@ -592,6 +895,42 @@ export function RunStatsTab() {
         });
       }
 
+      // ─── Sources bibliography (narrative footnotes) ────────────
+      // The narrative above used [N] footnote markers; list the
+      // URLs + titles here so the reader can follow every citation.
+      if (narrative?.sources?.length) {
+        addHeading(`Sources (${narrative.sources.length})`);
+        pdf.setFont("helvetica", "normal");
+        pdf.setFontSize(8.5);
+        setText(TEXT);
+        for (const src of narrative.sources) {
+          ensureSpace(5);
+          pdf.setFont("helvetica", "bold");
+          pdf.text(`[${src.id}]`, margin, y + 3);
+          pdf.setFont("helvetica", "normal");
+          const titleLine = src.title || src.url;
+          const titleLines = pdf.splitTextToSize(titleLine, contentW - 12) as string[];
+          for (let i = 0; i < titleLines.length; i++) {
+            ensureSpace(4);
+            pdf.text(titleLines[i], margin + 10, y + 3);
+            y += 4;
+          }
+          // URL + publisher subline
+          pdf.setFont("helvetica", "italic");
+          setText(MUTED);
+          const meta = [src.publisher, src.via, src.url].filter(Boolean).join(" · ");
+          const metaLines = pdf.splitTextToSize(meta, contentW - 12) as string[];
+          for (const line of metaLines) {
+            ensureSpace(3.5);
+            pdf.text(line, margin + 10, y + 3);
+            y += 3.5;
+          }
+          pdf.setFont("helvetica", "normal");
+          setText(TEXT);
+          y += 1;
+        }
+      }
+
       // ─── Page numbers + footer ────────────────────────────────
       const pageCount = pdf.getNumberOfPages();
       for (let p = 1; p <= pageCount; p++) {
@@ -724,7 +1063,45 @@ export function RunStatsTab() {
         <EventsBanner errors={errorEvents} warnings={warnEvents} />
       )}
 
-      <div className="rounded-lg p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+      {/* Realtime price banner — pinned at the top so the user (and
+          the eye scanning the report) anchors on a real number, not
+          on whatever stale price the agents quoted from old bars. */}
+      {debate.realtimePrice && (
+        <RealtimePriceBanner quote={debate.realtimePrice} />
+      )}
+
+      {/* Attached news bundle — only shown when the user wired one or
+          more news articles into the predict_analysis launcher. */}
+      {debate.attachedNews && debate.attachedNews.length > 0 && (
+        <AttachedNewsBlock items={debate.attachedNews} />
+      )}
+
+      {/* Layout rationale — small caption explaining WHY the report is
+          structured the way it is for THIS asset class. Lives near the
+          top so it provides reading context for what follows. */}
+      {debate.layout && (debate.layout.layout_rationale || debate.layout.sections?.length) && (
+        <LayoutRationaleBlock layout={debate.layout} />
+      )}
+
+      {/* ─── The primary view: prose report produced by NarrativeReporter.
+            Asset-class-aware — news blog for crypto, research note for
+            stocks, macro brief for commodities, policy brief for forex.
+            Inline citations link to panelist profiles + numbered external
+            sources. ──────────────────────────────────────────────────── */}
+      <NarrativeReport debate={debate} />
+
+      {/* ─── Structured pipeline data (advanced) ──────────────────────
+            The old tile-grid view. Hidden by default behind a collapsible
+            so the narrative above is what the user sees first. Kept intact
+            because some users want to audit individual stages, and the
+            PDF export still reads from these same data shapes. */}
+      <details className="rounded-lg" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+        <summary className="cursor-pointer px-3 py-2 text-[10px] font-bold uppercase tracking-wider transition-colors hover:bg-[var(--surface)]" style={{ color: "var(--text-muted)" }}>
+          Structured pipeline data (advanced)
+        </summary>
+        <div className="space-y-3 p-3" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+
+      <div className="rounded-lg p-3" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
         <div className="text-[9px] font-bold uppercase tracking-wider mb-2" style={{ color: "var(--text-muted)" }}>
           Pipeline Data Available
         </div>
@@ -1099,6 +1476,10 @@ export function RunStatsTab() {
           </div>
         </details>
       )}
+
+        </div>
+      </details>
+      {/* /Structured pipeline data (advanced) */}
     </div>
   );
 }
@@ -1125,7 +1506,51 @@ function EventsBanner({
       }`
     : `Run finished with ${warnings.length} warning${warnings.length === 1 ? "" : "s"}`;
 
-  const all = [...errors, ...warnings];
+  // Group events by (level, stage, normalized-message). When a network
+  // outage hits the LLM mid-debate we get one warn per agent per round
+  // — it can easily reach 100+ identical warnings. Collapsing them to
+  // "N × <pattern>" keeps the banner scannable and highlights that the
+  // failures are one root cause, not 100.
+  type RunEv = import("@/types").RunEvent;
+  const normalize = (msg: string): string => {
+    return msg
+      // "Agent Name (round N) failed:" → "<agent> (round <n>) failed:"
+      .replace(/^.+?\s+\(round\s+\d+\)\s+failed:/, "<agent> (round <n>) failed:")
+      // Any remaining standalone "round N" mentions
+      .replace(/\bround\s+\d+\b/gi, "round <n>");
+  };
+  interface EvGroup {
+    level: RunEv["level"];
+    stage: string;
+    pattern: string;       // human-friendly exemplar message
+    count: number;
+    firstTs?: string;
+    lastTs?: string;
+    samples: string[];     // first few raw messages, for the expanded view
+  }
+  const groups: EvGroup[] = [];
+  const byKey = new Map<string, EvGroup>();
+  for (const ev of [...errors, ...warnings]) {
+    const norm = normalize(ev.message || "");
+    const key = `${ev.level}::${ev.stage}::${norm}`;
+    let g = byKey.get(key);
+    if (!g) {
+      g = {
+        level: ev.level,
+        stage: ev.stage,
+        pattern: ev.message || "",
+        count: 0,
+        firstTs: ev.timestamp,
+        lastTs: ev.timestamp,
+        samples: [],
+      };
+      byKey.set(key, g);
+      groups.push(g);
+    }
+    g.count++;
+    g.lastTs = ev.timestamp;
+    if (g.samples.length < 4) g.samples.push(ev.message || "");
+  }
 
   return (
     <div
@@ -1149,10 +1574,11 @@ function EventsBanner({
         complete normally. Details below — these also appear in the server console.
       </div>
       <div className="space-y-1.5">
-        {all.map((ev, i) => {
-          const isErr = ev.level === "error";
+        {groups.map((g, i) => {
+          const isErr = g.level === "error";
           const dotColor = isErr ? "#ef4444" : "#f59e0b";
           const labelColor = isErr ? "#ef4444" : "#f59e0b";
+          const collapsed = g.count > 1;
           return (
             <div
               key={i}
@@ -1175,14 +1601,27 @@ function EventsBanner({
                       color: labelColor,
                     }}
                   >
-                    {ev.level}
+                    {g.level}
                   </span>
                   <span className="text-[9px] font-mono" style={{ color: "var(--text-muted)" }}>
-                    {ev.stage}
+                    {g.stage}
                   </span>
-                  {ev.timestamp && (
+                  {collapsed && (
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[8px] font-bold"
+                      style={{
+                        background: "var(--surface-2)",
+                        color: "var(--text-secondary)",
+                        border: "1px solid var(--border)",
+                      }}
+                      title={g.firstTs && g.lastTs ? `${g.firstTs.slice(11, 19)} – ${g.lastTs.slice(11, 19)}` : undefined}
+                    >
+                      ×{g.count}
+                    </span>
+                  )}
+                  {!collapsed && g.firstTs && (
                     <span className="text-[9px] font-mono" style={{ color: "var(--text-muted)" }}>
-                      {ev.timestamp.slice(11, 19)}
+                      {g.firstTs.slice(11, 19)}
                     </span>
                   )}
                 </div>
@@ -1190,7 +1629,29 @@ function EventsBanner({
                   className="mt-0.5 text-[10px] leading-snug"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  {ev.message}
+                  {collapsed ? (
+                    <>
+                      <span style={{ color: "var(--text-primary)" }}>
+                        {g.count} events —
+                      </span>{" "}
+                      {g.samples[0]}
+                      {g.count > 1 && g.samples.length > 1 && (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-[9px]" style={{ color: "var(--text-muted)" }}>
+                            Show {Math.min(g.count, g.samples.length)} sample{g.samples.length === 1 ? "" : "s"}
+                            {g.count > g.samples.length ? ` of ${g.count}` : ""}
+                          </summary>
+                          <ul className="mt-1 space-y-0.5 pl-3 text-[9px]" style={{ color: "var(--text-muted)" }}>
+                            {g.samples.slice(1).map((s, j) => (
+                              <li key={j}>• {s}</li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                    </>
+                  ) : (
+                    g.pattern
+                  )}
                 </div>
               </div>
             </div>
@@ -1273,5 +1734,146 @@ function DataStatus({ label, has, count }: { label: string; has: boolean; count?
         </span>
       )}
     </div>
+  );
+}
+
+/* ─── Realtime Price Banner ─────────────────────────────────────────
+   Shows the live tick the orchestrator pinned for every agent prompt.
+   When the source is binance the data is sub-second; yfinance can
+   be ~15 min delayed depending on the symbol — the source label and
+   "fetched X ago" let the user judge freshness. */
+function RealtimePriceBanner({
+  quote,
+}: {
+  quote: NonNullable<import("@/types").SimulationDebate["realtimePrice"]>;
+}) {
+  const ageSec = Math.max(0, Math.floor(Date.now() / 1000 - (quote.fetched_at || 0)));
+  const ageLabel = ageSec < 60
+    ? `${ageSec}s ago`
+    : ageSec < 3600
+      ? `${Math.floor(ageSec / 60)}m ago`
+      : `${Math.floor(ageSec / 3600)}h ago`;
+  return (
+    <div
+      className="rounded-lg p-3 flex items-center gap-3"
+      style={{
+        background: "linear-gradient(90deg, rgba(255,107,0,0.08), transparent)",
+        border: "1px solid rgba(255,107,0,0.35)",
+      }}
+    >
+      <div className="flex h-8 w-8 items-center justify-center rounded-full" style={{ background: "rgba(255,107,0,0.18)" }}>
+        <span className="text-[14px]" role="img" aria-label="lock">🔒</span>
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="text-[9px] font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>
+          Pinned current price · {quote.source} · {ageLabel}
+        </div>
+        <div className="text-xl font-black tabular-nums" style={{ color: "var(--text-primary)" }}>
+          ${Number(quote.price).toLocaleString(undefined, { maximumFractionDigits: 4 })}
+          <span className="ml-2 text-[10px] font-semibold" style={{ color: "var(--text-muted)" }}>
+            {quote.symbol}
+          </span>
+        </div>
+        <div className="mt-0.5 text-[9px]" style={{ color: "var(--text-tertiary)" }}>
+          Every agent was anchored to this number — overrides any stale prices in the bars.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Attached News block ───────────────────────────────────────────
+   The bundle of articles the user wired into the predict_analysis
+   launcher. Compact list with source + title + link; clicks open the
+   original source in a new tab. */
+function AttachedNewsBlock({
+  items,
+}: {
+  items: NonNullable<import("@/types").SimulationDebate["attachedNews"]>;
+}) {
+  return (
+    <div className="rounded-lg p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+      <div className="mb-2 flex items-center gap-2">
+        <span className="text-[9px] font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+          Attached News
+        </span>
+        <span className="rounded px-1.5 py-0.5 text-[8px] font-bold" style={{ background: "rgba(255,107,0,0.15)", color: "var(--accent)" }}>
+          {items.length} article{items.length === 1 ? "" : "s"} · primary evidence
+        </span>
+      </div>
+      <ul className="space-y-1.5">
+        {items.map((n, i) => (
+          <li key={i} className="text-[10px] leading-snug">
+            <div style={{ color: "var(--text-secondary)" }}>
+              <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                {n.title || "(untitled)"}
+              </span>
+              {n.source && (
+                <span className="ml-1.5" style={{ color: "var(--text-muted)" }}>
+                  · {n.source}
+                </span>
+              )}
+              {n.published_at && (
+                <span className="ml-1.5" style={{ color: "var(--text-muted)" }}>
+                  · {n.published_at}
+                </span>
+              )}
+            </div>
+            {n.summary && (
+              <div className="mt-0.5" style={{ color: "var(--text-tertiary)" }}>
+                {n.summary.slice(0, 240)}{n.summary.length > 240 ? "..." : ""}
+              </div>
+            )}
+            {n.url && (
+              <a
+                href={n.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:underline"
+                style={{ color: "var(--accent)" }}
+              >
+                Open source ↗
+              </a>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/* ─── Layout rationale block ────────────────────────────────────────
+   Tiny note explaining the asset-aware section ordering picked by
+   the LayoutDesigner agent. Useful for users who want to know why
+   crypto reports surface tokenomics before macro and equity reports
+   surface earnings before catalysts. */
+function LayoutRationaleBlock({
+  layout,
+}: {
+  layout: NonNullable<import("@/types").SimulationDebate["layout"]>;
+}) {
+  const sectionIds = (layout.sections || []).map((s) => s.id);
+  return (
+    <details className="rounded-lg" style={{ background: "var(--surface-2)", border: "1px solid var(--border-subtle)" }}>
+      <summary className="cursor-pointer px-3 py-2 text-[9px] font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+        Layout · {sectionIds.length} sections (asset-aware)
+      </summary>
+      <div className="px-3 pb-2 text-[10px] space-y-1.5">
+        {layout.layout_rationale && (
+          <div style={{ color: "var(--text-tertiary)" }}>{layout.layout_rationale}</div>
+        )}
+        <div className="flex flex-wrap gap-1">
+          {sectionIds.map((id) => (
+            <span
+              key={id}
+              className="rounded px-1.5 py-0.5 text-[9px] font-mono"
+              style={{ background: "var(--surface)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" }}
+            >
+              {id}
+            </span>
+          ))}
+        </div>
+      </div>
+    </details>
   );
 }

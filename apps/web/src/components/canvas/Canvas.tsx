@@ -345,9 +345,38 @@ export function Canvas() {
         {!hasWindows && <CanvasEmptyState />}
 
         {/* World — holds all windows + wires in canvas coordinates. The
-            transform is applied here; everything inside is zoom-aware. */}
+            transform is applied here; everything inside is zoom-aware.
+            `data-canvas-world` marks this element so port components
+            can back-compute cursor coords in world space.
+            `onDragOver` + `onDrop` accept skills dragged from the
+            LeftSidebar dropdown and spawn them at the drop location. */}
         <div
+          data-canvas-world
           className="absolute inset-0"
+          onDragOver={(e) => {
+            // Accept drops of `application/x-skill-id`. `onDragOver`
+            // must preventDefault to signal a valid drop target,
+            // otherwise onDrop never fires.
+            if (Array.from(e.dataTransfer.types).includes("application/x-skill-id")) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+            }
+          }}
+          onDrop={(e) => {
+            const skillId = e.dataTransfer.getData("application/x-skill-id");
+            if (!skillId) return;
+            e.preventDefault();
+            // Back-compute world coords: the world div currently has
+            // `translate(tx, ty) scale(scale)` applied, so invert it.
+            const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+            const worldX = (e.clientX - rect.left) / transform.scale;
+            const worldY = (e.clientY - rect.top) / transform.scale;
+            useStore.getState().addSkillLauncherWindow({
+              skillId,
+              x: Math.max(0, worldX - 140),  // center the 280px node on cursor
+              y: Math.max(0, worldY - 80),
+            });
+          }}
           style={{
             transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
             transformOrigin: "0 0",

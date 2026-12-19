@@ -578,6 +578,41 @@ const executors: Record<string, ToolExecutor> = {
       dataFeeds: (d.data_feeds || {}) as Record<string, string>,
       agentResearch,
       convergenceTimeline: timeline,
+      // Realtime quote — backend already serializes as a flat dict; we
+      // pass through verbatim so types/index.ts can typecheck it.
+      realtimePrice: d.realtime_price as {
+        price: number; source: string; fetched_at: number; symbol: string;
+      } | null | undefined ?? null,
+      // News bundle the user wired into the launcher — already
+      // normalized server-side (title/url/source/summary/published_at/tickers)
+      attachedNews: (d.attached_news || []) as Array<{
+        title: string; url: string; source: string; summary: string;
+        published_at: string; tickers: string[];
+      }>,
+      // LayoutDesigner output — array of {id, title, priority, emphasis,
+      // rationale} sections + a one-paragraph rationale. Renderer
+      // honors priority order; unknown ids are skipped silently.
+      layout: d.layout as {
+        sections: Array<{
+          id: string; title: string; priority: number;
+          emphasis: "hero" | "standard" | "compact"; rationale: string;
+        }>;
+        layout_rationale?: string;
+      } | null | undefined ?? null,
+      // NarrativeReporter output — asset-class-aware prose document.
+      // body_md carries inline [[agent:id]] + [[src:N]] citation tokens
+      // the frontend resolver expands to clickable pills + footnotes.
+      narrativeReport: d.narrative_report as {
+        style: "news_blog" | "research_note" | "macro_brief" | "policy_brief";
+        title: string;
+        subtitle?: string;
+        byline?: string;
+        sections: Array<{ heading: string; body_md: string }>;
+        sources: Array<{
+          id: number; url: string; title: string;
+          publisher?: string; via?: string; cited_by_agent?: string;
+        }>;
+      } | null | undefined ?? null,
       events,
     };
 

@@ -21,6 +21,7 @@ either register one or use the planned LLM-fallback path (not yet shipped).
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Awaitable, Callable, Dict, List
 
 from core.agents.pattern_agent import PatternAgent
@@ -848,12 +849,39 @@ async def _swarm_intelligence_processor(
         dataset_ids.insert(0, dataset_id)
 
     # Helper: load (bars, symbol) for one dataset id. Returns (None, fallback)
-    # when the id isn't in the store.
+    # when the id isn't in the store. Also drops any rows with NaN/None
+    # in the OHLC fields — yfinance forward-fills weekend / holiday gaps
+    # with NaN closes and downstream code paths (some via ccxt's mpq /
+    # other libs that treat numbers via the Rational ABC) raise
+    # `'float' object has no attribute 'numerator'` when one of those
+    # NaN values reaches them. Skipping the bad rows is safer than
+    # fabricating prices, and matches the chart's own client-side
+    # `isRenderableBar` guard.
+    import math as _math
+    def _is_clean_bar(b: Dict[str, Any]) -> bool:
+        for k in ("open", "high", "low", "close"):
+            v = b.get(k)
+            if v is None:
+                return False
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return False
+            if _math.isnan(fv) or _math.isinf(fv):
+                return False
+        return True
+
     def _load_dataset(dsid: str) -> tuple:
         df = store.get_dataframe(dsid)
         if df is None or len(df) == 0:
             return None, "Unknown"
-        bars_ = df.tail(500).to_dict("records")
+        raw = df.tail(500).to_dict("records")
+        bars_ = [b for b in raw if _is_clean_bar(b)]
+        if len(bars_) < len(raw):
+            print(
+                f"[swarm._load_dataset] dropped {len(raw) - len(bars_)} bar(s) "
+                f"with NaN/null OHLC from dataset {dsid} (kept {len(bars_)})"
+            )
         sym_ = "Unknown"
         meta = store.get_metadata(dsid)
         if meta:
@@ -935,6 +963,54 @@ async def _swarm_intelligence_processor(
             ],
         )
 
+    # ── Realtime price prefetch (anti-hallucination) ────────────────
+    # Stale bars + a 30-60s reasoning loop = agents quoting prices that
+    # don't exist any more. Grab the live tick once, here, and pass it
+    # into the orchestrator as the authoritative current_price. Every
+    # agent prompt gets it pinned at the top so they anchor their
+    # targets / stops to a real number. Timeout is short (≤2.5s) and
+    # failure is silent — we fall back to closes[-1] like before.
+    from core.data.realtime_price import fetch_realtime_price
+    rt_quote = await asyncio.to_thread(fetch_realtime_price, symbol)
+
+    # ── Attached news articles from the SkillLauncher ────────────────
+    # Frontend launcher passes `news_articles` when the user wires one
+    # or more news-kind windows into the predict_analysis node. Normalize
+    # into a list of dicts the orchestrator's IntelligenceGatherer can
+    # read without knowing the shape of the frontend chart-window model.
+    attached_news_raw = context.get("news_articles")
+    attached_news: List[Dict[str, Any]] = []
+    if isinstance(attached_news_raw, list):
+        for item in attached_news_raw:
+            if not isinstance(item, dict):
+                continue
+            attached_news.append({
+                "title": str(item.get("title") or ""),
+                "url": str(item.get("url") or ""),
+                "source": str(item.get("source") or ""),
+                "summary": str(item.get("summary") or ""),
+                "published_at": str(item.get("published_at") or ""),
+                "tickers": list(item.get("tickers") or []),
+            })
+
+    # Inline the attached news into report_text so any stage that
+    # reads the user's report (context_analyzer, reporter) sees them
+    # even if a codepath bypasses `attached_news`.
+    if attached_news:
+        news_block_lines = ["## User-attached news articles (treat as primary evidence):"]
+        for n in attached_news[:10]:
+            title = n["title"] or "(untitled)"
+            src = n["source"] or ""
+            pub = n["published_at"] or ""
+            line = f"- [{src}{' · ' if src and pub else ''}{pub}] {title}"
+            if n["summary"]:
+                line += f"\n  {n['summary'][:400]}"
+            if n["url"]:
+                line += f"\n  {n['url']}"
+            news_block_lines.append(line)
+        news_block = "\n".join(news_block_lines)
+        report = (report + "\n\n" + news_block).strip() if report else news_block
+
     try:
         # Pass request_id through so the orchestrator publishes stage
         # updates to services.api.progress — drives the live "running
@@ -945,19 +1021,30 @@ async def _swarm_intelligence_processor(
             bars=bars,
             symbol=symbol,
             report_text=report,
+            realtime_price=rt_quote,
+            attached_news=attached_news,
         )
     except Exception as exc:  # noqa: BLE001
         import traceback
+        tb_text = traceback.format_exc()
         traceback.print_exc()
-        # Surface accumulated events so the UI can show what happened up to
-        # the crash even on total-failure paths.
+        # Surface accumulated events + the full Python traceback so the
+        # UI can show diagnostic detail for crashes that happen mid-
+        # pipeline (instead of just the bare exception message). The
+        # frontend Run Warnings card already renders `data.error_traceback`
+        # if present.
         partial_events = list(orchestrator.run_events) if 'orchestrator' in locals() else []
         return SkillResponse(
             reply=f"Swarm debate failed: {exc}",
             tool_calls=[
                 {"tool": "notify.toast", "value": {"level": "error", "message": f"Debate error: {exc}"}},
             ],
-            data={"error": str(exc), "events": partial_events},
+            data={
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "error_traceback": tb_text,
+                "events": partial_events,
+            },
         )
 
     # Wrap the orchestrator's raw dict with the top-level identity fields
