@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { useStore } from "@/store/useStore";
 import { fetchNews, type NewsItem, type NewsFeedStatus } from "@/lib/api";
+import { handleExternalClick } from "@/lib/openExternal";
 
 /**
  * News page — Bloomberg Terminal-style feed reader.
@@ -437,6 +438,7 @@ export default function NewsPage() {
                   href={selected.url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={handleExternalClick(selected.url)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors"
                   style={{
                     background: "var(--accent)",

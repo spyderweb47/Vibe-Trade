@@ -1,6 +1,7 @@
 "use client";
 
 import type { ChartWindow } from "@/types";
+import { handleExternalClick } from "@/lib/openExternal";
 
 type NewsItem = NonNullable<ChartWindow["newsItem"]>;
 
@@ -61,6 +62,7 @@ export function NewsArticleWindow({ item }: { item: NewsItem }) {
         target="_blank"
         rel="noopener noreferrer"
         onMouseDown={(e) => e.stopPropagation()}
+        onClick={handleExternalClick(item.url)}
         className="mt-4 inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold uppercase transition-colors"
         style={{
           background: "var(--accent)",

@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { useStore } from "@/store/useStore";
 import type { NewsEvent, NewsCategory } from "@/types";
+import { handleExternalClick } from "@/lib/openExternal";
 
 /**
  * Bottom-panel tab rendered by the `historic_news` skill.
@@ -416,6 +417,7 @@ function ArticleDetail({ event }: { event: NewsEvent }) {
           href={event.url}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={handleExternalClick(event.url)}
           className="mt-4 inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors"
           style={{
             background: "var(--accent)",
